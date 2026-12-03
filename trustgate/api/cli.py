@@ -259,7 +259,16 @@ def cmd_sync(args: argparse.Namespace) -> int:
     ledger = AuditLedger(cfg.audit_path)
     while True:
         res = sync.push(ledger, cfg.cloud.url, cfg.cloud.api_key, cfg.cloud.machine_id,
-                        cfg.cloud.batch_size, cfg.cloud.timeout)
+                        cfg.cloud.batch_size, cfg.cloud.timeout,
+                        log_key=cfg.cloud.log_key, log_name=cfg.cloud.log_name)
+        if res.witness_error:
+            print(f"WITNESS FAILED  {res.witness_error}", file=sys.stderr)
+            print("         keep this machine's .receipts.jsonl and .witness.json: they hold "
+                  "the Cloud's signed checkpoints, which are the evidence.", file=sys.stderr)
+            return EXIT_DENIED
+        if res.unchecked and not args.watch:
+            print("note: receipts arrived but were not checked; add the Cloud's log_key "
+                  "(GET /v1/log/key) to [cloud] in config.toml", file=sys.stderr)
         if res.rejected:
             print(f"REFUSED  {res.error}", file=sys.stderr)
             print("         the cloud holds lines this machine's ledger no longer "
@@ -269,7 +278,8 @@ def cmd_sync(args: argparse.Namespace) -> int:
             print(f"warning: {res.error} (will retry)", file=sys.stderr)
         elif res.sent:
             print(f"sent {res.sent} entr{'y' if res.sent == 1 else 'ies'}, "
-                  f"cloud is up to seq {res.up_to_seq} for {cfg.cloud.machine_id}")
+                  f"cloud is up to seq {res.up_to_seq} for {cfg.cloud.machine_id}"
+                  + (f", {res.receipts} receipts checked" if res.receipts else ""))
         elif not args.watch:
             print(f"OK  nothing new, cloud is up to seq {res.up_to_seq}")
         if not args.watch:

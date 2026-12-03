@@ -129,6 +129,10 @@ class CloudConfig:
     api_key: str = ""
     batch_size: int = 200
     timeout: float = 5.0
+    log_key: str = ""
+    """The Cloud's public log key (base64 Ed25519), from GET /v1/log/key. Public,
+    so it may sit in the TOML file. With it, every receipt is checked."""
+    log_name: str = "trustgate.cloud/log"
 
     @property
     def enabled(self) -> bool:
@@ -187,6 +191,8 @@ class Config:
         if isinstance(cloud, dict):
             self.cloud.url = str(cloud.get("url", self.cloud.url)).rstrip("/")
             self.cloud.machine = str(cloud.get("machine", self.cloud.machine))
+            self.cloud.log_key = str(cloud.get("log_key", self.cloud.log_key))
+            self.cloud.log_name = str(cloud.get("log_name", self.cloud.log_name))
             try:
                 self.cloud.batch_size = int(cloud.get("batch_size", self.cloud.batch_size))
                 self.cloud.timeout = float(cloud.get("timeout", self.cloud.timeout))
@@ -220,6 +226,7 @@ class Config:
         self.cloud.url = env.get("TRUSTGATE_CLOUD_URL", self.cloud.url).rstrip("/")
         self.cloud.machine = env.get("TRUSTGATE_CLOUD_MACHINE", self.cloud.machine)
         self.cloud.api_key = env.get("TRUSTGATE_CLOUD_KEY", "")
+        self.cloud.log_key = env.get("TRUSTGATE_CLOUD_LOG_KEY", self.cloud.log_key)
 
         self.approval.mode = env.get("TRUSTGATE_APPROVAL_MODE", self.approval.mode)
         self.approval.on_timeout = env.get(

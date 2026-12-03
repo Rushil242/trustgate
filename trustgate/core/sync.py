@@ -24,7 +24,14 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from trustgate.core import checkpoint as cp
 from trustgate.core.audit import AuditLedger
+from trustgate.core.receipts import (
+    DEFAULT_LOG_NAME,
+    ReceiptError,
+    verify_batch,
+    verify_extends,
+)
 
 # (method, url, payload or None, headers, timeout) -> (status, parsed body)
 Transport = Callable[[str, str, dict | None, dict, float], tuple[int, dict]]
@@ -93,6 +100,12 @@ class SyncResult:
     rejected: bool = False
     """The cloud refused this machine's history. Not a network blip: it means
     the local ledger disagrees with lines the cloud already holds."""
+    witness_error: str = ""
+    """The Cloud's receipts or checkpoints did not check out: it may have
+    rewritten or forked its log. Evidence, not a blip; never retried quietly."""
+    receipts: int = 0
+    unchecked: bool = False
+    """Receipts arrived but no Cloud log key is configured to check them."""
 
     @property
     def ok(self) -> bool:
@@ -108,6 +121,8 @@ def push(
     timeout: float = 5.0,
     transport: Transport = urllib_transport,
     _resynced: bool = False,
+    log_key: str = "",
+    log_name: str = DEFAULT_LOG_NAME,
 ) -> SyncResult:
     """Send every entry the cloud does not have yet. Never raises."""
     result = SyncResult()
@@ -139,6 +154,17 @@ def push(
             cursor.save()
             result.sent += int(body.get("accepted", len(batch)))
             result.up_to_seq = cursor.seq
+            try:
+                taken = take_receipts(ledger, body, batch, machine, url, headers, timeout,
+                                      transport, log_key, log_name)
+            except ReceiptError as exc:
+                result.witness_error = str(exc)
+                result.error = f"witness check failed: {exc}"
+                return result
+            if taken is None:
+                result.unchecked = result.unchecked or "receipts" in body
+            else:
+                result.receipts += taken
             continue
 
         expected = body.get("expected_seq")
@@ -149,7 +175,8 @@ def push(
             cursor.entry_hash = str(body.get("last_hash", ""))
             cursor.save()
             again = push(
-                ledger, url, api_key, machine, batch_size, timeout, transport, _resynced=True
+                ledger, url, api_key, machine, batch_size, timeout, transport, _resynced=True,
+                log_key=log_key, log_name=log_name,
             )
             again.sent += result.sent
             return again
@@ -159,6 +186,62 @@ def push(
         return result
 
     return result
+
+
+def receipts_path(ledger: AuditLedger) -> Path:
+    return ledger.path.with_name(ledger.path.name + ".receipts.jsonl")
+
+
+def witness_state_path(ledger: AuditLedger) -> Path:
+    return ledger.path.with_name(ledger.path.name + ".witness.json")
+
+
+def last_checkpoint(ledger: AuditLedger) -> str:
+    """The last signed checkpoint this machine verified, or ""."""
+    try:
+        return str(json.loads(witness_state_path(ledger).read_text())["checkpoint"])
+    except (OSError, ValueError, KeyError):
+        return ""
+
+
+def take_receipts(ledger, body, batch, machine, url, headers, timeout, transport,
+                  log_key, log_name) -> int | None:
+    """Check and keep the receipts for one accepted batch. Returns how many.
+
+    None when there is nothing to check with (no key configured, or a Cloud
+    that sends no receipts). Raises ReceiptError when anything fails: a bad
+    signature, a proof that does not place the entry, or a checkpoint that
+    does not extend the last one this machine saw.
+    """
+    if "checkpoint" not in body or not log_key:
+        return None
+    import base64
+
+    public = base64.b64decode(log_key)
+    verified = verify_batch(body, batch, machine, log_name, public)
+
+    previous = last_checkpoint(ledger)
+    if previous:
+        old = cp.open_checkpoint(previous, {log_name: public}, need={log_name})
+        new = verified.checkpoint
+        proof: list[str] = []
+        if new.size > old.size:
+            status, reply = transport(
+                "GET", f"{url.rstrip('/')}/v1/log/consistency?old={old.size}&new={new.size}",
+                None, headers, timeout)
+            if status != 200:
+                raise ReceiptError(f"the Cloud gave no consistency proof (HTTP {status})")
+            proof = list(reply.get("proof", []))
+        verify_extends(old, new, proof)
+
+    with receipts_path(ledger).open("a", encoding="utf-8") as fh:
+        for record in verified.receipts:
+            fh.write(json.dumps({**record, "machine": machine, "checkpoint": verified.note},
+                                sort_keys=True) + "\n")
+    tmp = witness_state_path(ledger).with_suffix(".tmp")
+    tmp.write_text(json.dumps({"checkpoint": verified.note}), encoding="utf-8")
+    tmp.replace(witness_state_path(ledger))
+    return len(verified.receipts)
 
 
 class CloudResolutions:
@@ -189,6 +272,8 @@ class CloudResolutions:
             self.cloud.batch_size,
             self.cloud.timeout,
             self.transport,
+            log_key=self.cloud.log_key,
+            log_name=self.cloud.log_name,
         )
         self.uploaded = res.ok
 
