@@ -5,7 +5,7 @@ description = "A control and audit layer for AI agents: deterministic policy dec
 readme = "README.md"
 license = "MIT"
 requires-python = ">=3.11"
-authors = [{ name = "Karna Venkata Lokesh Reddy" }]
+authors = [{ name = "Rushil Chilakala" }]
 keywords = ["ai-agents", "policy", "governance", "audit", "security", "claude-code"]
 classifiers = [
     "Development Status :: 3 - Alpha",

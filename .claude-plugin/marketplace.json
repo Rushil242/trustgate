@@ -1,6 +1,6 @@
 {
   "name": "trustgate",
-  "owner": { "name": "Rushil242", "url": "https://github.com/Rushil242" },
+  "owner": { "name": "Rushil Chilakala", "url": "https://github.com/Rushil242" },
   "description": "TrustGate: open-source guardrails for AI agents.",
   "plugins": [
     {
