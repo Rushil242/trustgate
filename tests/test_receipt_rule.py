@@ -234,3 +234,16 @@ def test_a_receipt_for_a_different_entry_at_the_same_seq_does_not_count(tmp_path
     room.syncer.witnessed_seq = next_seq + 100
     permission, reason = _decide(room, "npm test")
     assert permission == "deny" and "did not return a receipt" in reason
+
+
+def test_the_pack_shows_an_action_refused_for_lack_of_a_receipt_as_stopped(tmp_path):
+    from trustgate.core import evidence
+
+    room, cloud = _room(tmp_path)
+    assert _decide(room, "npm test")[0] == "allow"
+    cloud.down = True
+    assert _decide(room, "git push origin main")[0] == "deny"
+    pack = evidence.build(AuditLedger(room.ledger.path))
+    assert pack.effects.get("allow") == 1 and pack.effects.get("block") == 1
+    assert pack.blocked[0]["reasons"][0]["rule_id"] == "receipt-rule"
+    assert "receipt-rule" in evidence.to_markdown(pack)

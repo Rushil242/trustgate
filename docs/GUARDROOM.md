@@ -72,6 +72,36 @@ trustgate-admin guardroom status --prod      # includes the public key
 Set `Defaults timestamp_timeout=0` with `visudo`, so sudo asks for your
 password every time and an agent cannot reuse a recent one.
 
+## Witness receipts: no receipt, no action
+
+With TrustGate Cloud, the guard room ships its own log in the background and
+checks the Cloud's signed receipts. It can also make every allowed action wait
+for its receipt first. Put this in `config.toml` in the daemon's state folder:
+
+```toml
+[cloud]
+url = "https://your-cloud"
+machine = "build-server-1"
+log_key = "BASE64 KEY FROM GET /v1/log/key"   # public, safe to keep here
+
+[witness]
+mode = "required"        # off | budget | required
+budget_entries = 50      # budget mode: how many unwitnessed actions to allow
+budget_seconds = 60      # budget mode: for how long
+```
+
+Put the Cloud API key in `cloud.key` in the same folder (mode 0600, owned by
+the daemon's user), not in the LaunchDaemon file, which every user can read.
+
+* `required`: an allow is answered only after the Cloud returned a verified
+  receipt for that exact entry. If the Cloud is down, or its log does not
+  extend what it signed before, the action is refused and the log says why.
+* `budget`: a small backlog may wait; past it, a person is asked.
+* An unknown mode is treated as `required`.
+
+`trustgate-admin guardroom status --prod` shows the mode, the backlog and
+the last error.
+
 ## What it does not do yet
 
 * In local approval mode, Claude Code shows its own prompt and does not tell
@@ -86,7 +116,8 @@ password every time and an agent cannot reuse a recent one.
   key next.
 * The pack checks signatures only when given the public key
   (`trustgate verify-audit --pubkey`).
-* A rewrite of the not-yet-synced tail is still possible for someone with
-  root. Witness receipts close that.
+* Root can still rewrite the not-yet-synced tail in `off` or `budget` mode.
+  In `required` mode there is no unsynced tail: every action that ran was
+  receipted first.
 * Root can do anything. The guard room protects against the agent, not
   against the machine's administrator.

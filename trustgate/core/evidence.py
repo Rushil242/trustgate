@@ -255,6 +255,16 @@ def build_from_entries(
             for p in constitution.principles
         ]
 
+    # The receipt rule can refuse an action the rules allowed (no witness
+    # receipt). The decision line still says allow, so count it as stopped,
+    # with the reason, or the pack would show as run something that never ran.
+    overridden = {
+        e.get("request_id", ""): e for e in entries
+        if e.get("kind") == "resolution"
+        and (e.get("approver") or {}).get("id") == WITNESS_APPROVER
+        and e.get("outcome") in ("denied", "unknown")
+    }
+
     resolutions: dict[str, dict] = {}
     if cloud:
         resolutions = _cloud_resolutions(entries, pack)
@@ -280,6 +290,13 @@ def build_from_entries(
         pack.protection[entry.get("protection_level")] += 1
         _note_policy(pack, entry)
         effect = entry.get("effect", "")
+        override = overridden.get(entry.get("request_id", ""))
+        if effect == "allow" and override is not None:
+            effect = "block" if override.get("outcome") == "denied" else "escalate"
+            entry = {**entry, "effect": effect, "reasons": [{
+                "guard": "witness", "rule_id": "receipt-rule",
+                "message": str(override.get("detail", "no witness receipt")),
+                "severity": "high"}] + list(entry.get("reasons") or [])}
         pack.effects[effect] += 1
         pack.surfaces[entry.get("surface", "unknown")] += 1
 
@@ -295,6 +312,7 @@ def build_from_entries(
 
 
 CLOUD_METHOD_PREFIX = "cloud console"
+WITNESS_APPROVER = "trustgate-witness"
 
 
 def _cloud_resolutions(entries: list[dict], pack: EvidencePack) -> dict[str, dict]:
