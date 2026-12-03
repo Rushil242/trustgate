@@ -221,3 +221,16 @@ def test_status_reports_the_witness(tmp_path):
     status = room.handle({"op": "status"}, 501, False)["witness"]
     assert status["mode"] == "required" and status["cloud"] and status["checks_receipts"]
     assert status["backlog"] == 0 and status["last_error"] == ""
+
+
+def test_a_receipt_for_a_different_entry_at_the_same_seq_does_not_count(tmp_path, monkeypatch):
+    """The hash check on its own, with the sync-side check out of the way."""
+    room, cloud = _room(tmp_path)
+    cloud.down = True
+    monkeypatch.setattr(room.syncer, "push_now", lambda: sync.SyncResult())
+    next_seq = room.ledger._tail()[1]
+    sync.receipts_path(room.ledger).write_text(json.dumps(
+        {"seq": next_seq, "entry_hash": "0" * 64, "index": 0, "proof": []}) + "\n")
+    room.syncer.witnessed_seq = next_seq + 100
+    permission, reason = _decide(room, "npm test")
+    assert permission == "deny" and "did not return a receipt" in reason
