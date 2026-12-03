@@ -219,3 +219,26 @@ def test_malformed_notes_are_refused(bad):
 def test_malformed_checkpoints_are_refused(body):
     with pytest.raises(ValueError):
         cp.Checkpoint.parse(body)
+
+
+def test_cached_tree_gives_the_same_answers():
+    for n in range(1, 34):
+        leaves = _tree(n)
+        t = m.Tree(leaves)
+        assert t.root() == m.root(leaves)
+        for i in range(n):
+            assert t.inclusion_proof(i) == m.inclusion_proof(leaves, i)
+        for old in range(1, n + 1):
+            assert t.consistency_proof(old) == m.consistency_proof(leaves, old)
+            assert t.root(old) == m.root(leaves[:old])
+
+
+def test_cached_tree_is_fast_enough_for_a_witness():
+    import time
+
+    t = m.Tree(_tree(100_000))
+    started = time.perf_counter()
+    t.root()
+    proofs = [t.inclusion_proof(i) for i in range(99_800, 100_000)]  # a 200-entry batch
+    assert time.perf_counter() - started < 2.0
+    assert m.verify_inclusion(t.leaves[99_999], 99_999, 100_000, proofs[-1], t.root())

@@ -147,3 +147,69 @@ def verify_consistency(old_size: int, new_size: int, old_root: bytes, new_root: 
         fn >>= 1
         sn >>= 1
     return sn == 0 and fr == old_root and sr == new_root
+
+
+class Tree:
+    """A tree over fixed leaves that remembers every subtree hash it computes.
+
+    The module functions above recompute subtrees on every call, which is
+    fine for a few proofs and far too slow for a witness handing out a proof
+    per entry on a large log. Here each (start, end) range is hashed once, so
+    after the first root every proof costs O(log n) cached lookups.
+    """
+
+    def __init__(self, leaves: list[bytes]) -> None:
+        self.leaves = leaves
+        self._memo: dict[tuple[int, int], bytes] = {}
+
+    def __len__(self) -> int:
+        return len(self.leaves)
+
+    def range_root(self, start: int, end: int) -> bytes:
+        key = (start, end)
+        found = self._memo.get(key)
+        if found is not None:
+            return found
+        n = end - start
+        if n == 0:
+            value = EMPTY_ROOT
+        elif n == 1:
+            value = self.leaves[start]
+        else:
+            k = _split(n)
+            value = node_hash(self.range_root(start, start + k), self.range_root(start + k, end))
+        self._memo[key] = value
+        return value
+
+    def root(self, size: int | None = None) -> bytes:
+        return self.range_root(0, len(self.leaves) if size is None else size)
+
+    def inclusion_proof(self, index: int, size: int | None = None) -> list[bytes]:
+        size = len(self.leaves) if size is None else size
+        if not 0 <= index < size <= len(self.leaves):
+            raise IndexError(f"leaf {index} is not in a tree of size {size}")
+        return self._path(index, 0, size)
+
+    def _path(self, index: int, start: int, end: int) -> list[bytes]:
+        n = end - start
+        if n == 1:
+            return []
+        k = _split(n)
+        if index < start + k:
+            return self._path(index, start, start + k) + [self.range_root(start + k, end)]
+        return self._path(index, start + k, end) + [self.range_root(start, start + k)]
+
+    def consistency_proof(self, old_size: int, size: int | None = None) -> list[bytes]:
+        size = len(self.leaves) if size is None else size
+        if not 0 < old_size <= size <= len(self.leaves):
+            raise ValueError(f"cannot prove size {old_size} against a tree of size {size}")
+        return self._sub(old_size, 0, size, True)
+
+    def _sub(self, m: int, start: int, end: int, complete: bool) -> list[bytes]:
+        n = end - start
+        if m == n:
+            return [] if complete else [self.range_root(start, end)]
+        k = _split(n)
+        if m <= k:
+            return self._sub(m, start, start + k, complete) + [self.range_root(start + k, end)]
+        return self._sub(m - k, start + k, end, False) + [self.range_root(start, start + k)]
