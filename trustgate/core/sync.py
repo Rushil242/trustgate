@@ -135,6 +135,16 @@ def push(
         result.error = f"could not read the ledger: {exc}"
         return result
 
+    if cursor.seq >= 0 and cursor.entry_hash:
+        # The Cloud already confirmed the line at cursor.seq. If the local
+        # ledger no longer holds that exact line, it was rewritten here.
+        here = next((e for e in entries if int(e.get("seq", -1)) == cursor.seq), None)
+        if here is None or here.get("entry_hash") != cursor.entry_hash:
+            result.error = (f"the local ledger no longer holds the entry the Cloud confirmed at "
+                            f"seq {cursor.seq}: it was rewritten or truncated on this machine")
+            result.rejected = True
+            return result
+
     pending = [e for e in entries if int(e.get("seq", -1)) > cursor.seq]
     if not pending:
         return result

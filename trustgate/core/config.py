@@ -148,12 +148,37 @@ class CloudConfig:
 
 
 @dataclass
+class WitnessConfig:
+    """The receipt rule: does an action wait for a witness before it runs?
+
+    * `off`: no waiting. Entries go to the Cloud when the syncer gets to them.
+    * `budget`: allow while at most `budget_entries` entries, for at most
+      `budget_seconds`, are waiting for a receipt. Past that, ask a person.
+    * `required`: no receipt, no action. An allow is answered only after the
+      Cloud returned a receipt for that very entry. If the Cloud is down, deny.
+
+    Only the guard room daemon applies this; it is the one process that both
+    writes the log and talks to the Cloud.
+    """
+
+    mode: str = "off"
+    budget_entries: int = 50
+    budget_seconds: float = 60.0
+    sync_interval: float = 5.0
+
+    @property
+    def active(self) -> bool:
+        return self.mode in ("budget", "required")
+
+
+@dataclass
 class Config:
     constitution_path: str = "trustgate.constitution.yaml"
     audit_path: str = field(default_factory=lambda: str(DEFAULT_HOME / "audit.jsonl"))
     judge: JudgeConfig = field(default_factory=JudgeConfig)
     approval: ApprovalConfig = field(default_factory=ApprovalConfig)
     cloud: CloudConfig = field(default_factory=CloudConfig)
+    witness: WitnessConfig = field(default_factory=WitnessConfig)
     verbose: bool = False
 
     @classmethod
@@ -199,6 +224,20 @@ class Config:
             except (TypeError, ValueError):
                 pass
 
+        witness = data.get("witness", {})
+        if isinstance(witness, dict):
+            mode = str(witness.get("mode", self.witness.mode)).lower()
+            self.witness.mode = mode if mode in ("off", "budget", "required") else "required"
+            try:
+                self.witness.budget_entries = int(
+                    witness.get("budget_entries", self.witness.budget_entries))
+                self.witness.budget_seconds = float(
+                    witness.get("budget_seconds", self.witness.budget_seconds))
+                self.witness.sync_interval = float(
+                    witness.get("sync_interval", self.witness.sync_interval))
+            except (TypeError, ValueError):
+                pass
+
         approval = data.get("approval", {})
         if isinstance(approval, dict):
             self.approval.mode = approval.get("mode", self.approval.mode)
@@ -226,6 +265,14 @@ class Config:
         self.cloud.url = env.get("TRUSTGATE_CLOUD_URL", self.cloud.url).rstrip("/")
         self.cloud.machine = env.get("TRUSTGATE_CLOUD_MACHINE", self.cloud.machine)
         self.cloud.api_key = env.get("TRUSTGATE_CLOUD_KEY", "")
+        key_file = env.get("TRUSTGATE_CLOUD_KEY_FILE", "")
+        if not self.cloud.api_key and key_file:
+            # For the guard room: the key sits in its private state folder,
+            # because a LaunchDaemon plist is readable by every user.
+            try:
+                self.cloud.api_key = Path(key_file).read_text(encoding="utf-8").strip()
+            except OSError:
+                pass
         self.cloud.log_key = env.get("TRUSTGATE_CLOUD_LOG_KEY", self.cloud.log_key)
 
         self.approval.mode = env.get("TRUSTGATE_APPROVAL_MODE", self.approval.mode)

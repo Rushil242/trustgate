@@ -86,3 +86,17 @@ def test_the_key_comes_only_from_the_environment(tmp_path, monkeypatch):
 
     monkeypatch.setenv("TRUSTGATE_CLOUD_KEY", "tgk_from_env")
     assert Config.load(toml).cloud.api_key == "tgk_from_env"
+
+
+def test_a_rewrite_of_an_already_confirmed_line_is_caught_before_sending(tmp_path):
+    ledger = AuditLedger(tmp_path / "a.jsonl")
+    _write(ledger, "npm test")
+    entry = _write(ledger, "git push origin main")
+    sync.push(ledger, "http://x", "k", "m", transport=lambda *a: (
+        200, {"accepted": 2, "last_seq": entry.seq, "last_hash": entry.entry_hash}))
+    lines = ledger.path.read_text().splitlines()
+    ledger.path.write_text(lines[0] + "\n")  # drop the confirmed line
+    _write(ledger, "ls")  # a different line now sits at the same seq
+    sent = []
+    res = sync.push(ledger, "http://x", "k", "m", transport=lambda *a: sent.append(a) or (200, {}))
+    assert res.rejected and "rewritten or truncated" in res.error and sent == []

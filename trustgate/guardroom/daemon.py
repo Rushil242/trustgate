@@ -60,6 +60,9 @@ class IndexedLedger(AuditLedger):
         super().__init__(path, signer=signer)
         self._answers: dict[str, dict] = {}
         self.escalations: set[str] = set()
+        self.seq_of: dict[str, int] = {}
+        self.hash_of: dict[str, str] = {}
+        """Request id -> seq of its decision, for the receipt rule."""
         check = self.verify()
         self.chain_ok_at_start = bool(check.ok)
         if check.ok:
@@ -72,6 +75,8 @@ class IndexedLedger(AuditLedger):
 
     def write(self, req, dec, *args, **kwargs):
         entry = super().write(req, dec, *args, **kwargs)
+        self.seq_of[entry.request_id] = entry.seq
+        self.hash_of[entry.request_id] = entry.entry_hash
         if dec.effect.value == "escalate":
             self.escalations.add(entry.request_id)
         return entry
@@ -102,7 +107,8 @@ class _RecordOnly:
 class GuardRoom:
     """Everything the daemon decides. Sockets are a thin layer on top."""
 
-    def __init__(self, state_dir: str | Path, config: Config | None = None) -> None:
+    def __init__(self, state_dir: str | Path, config: Config | None = None,
+                 transport=None) -> None:
         self.state = Path(state_dir)
         self.state.mkdir(parents=True, exist_ok=True)
         os.chmod(self.state, 0o700)
@@ -126,6 +132,12 @@ class GuardRoom:
             print("trustgated: WARNING: no signing key (install trustgate[guardroom]); "
                   "log entries will not be signed", file=sys.stderr)
         self._record_policy_at_start()
+        key_file = self.state / "cloud.key"
+        if self.cfg.cloud.url and not self.cfg.cloud.api_key and key_file.is_file():
+            self.cfg.cloud.api_key = key_file.read_text(encoding="utf-8").strip()
+        from trustgate.guardroom.witness import Syncer
+
+        self.syncer = Syncer(self, transport)
 
     # -- building ---------------------------------------------------------
 
@@ -229,6 +241,7 @@ class GuardRoom:
             "signing": self.ledger.signer is not None,
             "key_id": getattr(self.ledger.signer, "key_id", ""),
             "public_key": getattr(self.ledger.signer, "public_b64", ""),
+            "witness": self.syncer.status(),
         }
 
     def op_decide(self, request: dict, caller_uid: int | None) -> dict:
@@ -256,6 +269,13 @@ class GuardRoom:
             finally:
                 self.waiting.discard(decision.request_id)
             return {"ok": True, "response": response}
+        if decision.effect.value == "allow" and self.cfg.witness.active:
+            override = self.syncer.gate(decision.request_id)
+            if override is not None:
+                permission, reason = override
+                self.syncer.record_override(decision.request_id, permission, reason)
+                return {"ok": True, "response": hook_mod._response(
+                    permission, f"TrustGate: no receipt, no action. {reason}.")}
         return {"ok": True, "response": hook_mod.to_hook_response(decision)}
 
     def op_observe(self, request: dict, caller_uid: int | None) -> dict:
@@ -361,9 +381,11 @@ class _Server(socketserver.ThreadingUnixStreamServer):
 
 
 def serve(state_dir: str | Path, run_dir: str | Path, config: Config | None = None,
-          ready: threading.Event | None = None) -> tuple[_Server, _Server]:
-    """Start both sockets in background threads and return the servers."""
-    room = GuardRoom(state_dir, config)
+          ready: threading.Event | None = None, transport=None) -> tuple[_Server, _Server]:
+    """Start both sockets (and the syncer, if a Cloud is set) in background threads."""
+    room = GuardRoom(state_dir, config, transport=transport)
+    if room.cfg.cloud.enabled:
+        threading.Thread(target=room.syncer.run, daemon=True).start()
     run = Path(run_dir)
     run.mkdir(parents=True, exist_ok=True)
     os.chmod(run, 0o755)

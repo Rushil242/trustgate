@@ -1,0 +1,223 @@
+"""Phase 2D: the receipt rule in the guard room. No receipt, no action.
+
+A small fake Cloud, built from the engine's own Merkle and checkpoint code,
+stands in for TrustGate Cloud (which lives in a private repo). It can be
+switched off, forked, or made to refuse a rewritten history.
+"""
+
+from __future__ import annotations
+
+import json
+import time
+from urllib.parse import parse_qs, urlparse
+
+import pytest
+
+from trustgate.core import checkpoint as cp
+from trustgate.core import merkle, sync
+from trustgate.core.audit import AuditLedger
+from trustgate.core.config import Config
+from trustgate.core.receipts import b64, leaf_for
+from trustgate.core.signing import Signer
+from trustgate.guardroom.daemon import GuardRoom
+
+NAME = "trustgate.cloud/log"
+
+
+class FakeCloud:
+    def __init__(self):
+        self.key = Signer.from_seed(bytes([9]) * 32)
+        self.leaves: list[bytes] = []
+        self.held: dict[int, str] = {}  # seq -> entry_hash, one machine
+        self.down = False
+
+    def note(self):
+        body = cp.Checkpoint(f"{NAME}/t_test", len(self.leaves), merkle.root(self.leaves)).body()
+        return cp.sign_note(body, NAME, self.key)
+
+    def fork(self):
+        self.leaves[0] = merkle.leaf_hash(b"a different history")
+
+    def __call__(self, method, url, payload, headers, timeout):
+        if self.down:
+            return 0, {"detail": "could not reach the cloud"}
+        parsed = urlparse(url)
+        if parsed.path.endswith("/v1/log/consistency"):
+            q = {k: int(v[0]) for k, v in parse_qs(parsed.query).items()}
+            return 200, {"proof": b64(merkle.consistency_proof(self.leaves[:q["new"]], q["old"]))}
+        new = []
+        for e in payload["entries"]:
+            seq = int(e["seq"])
+            if seq in self.held:
+                if self.held[seq] != e["entry_hash"]:
+                    return 409, {"detail": "history rewritten", "rewritten": True,
+                                 "expected_seq": max(self.held) + 1}
+                continue
+            if seq > 0 and e.get("prev_hash") != self.held.get(seq - 1):
+                # Like the real Cloud: a line that does not link to what it holds.
+                return 409, {"detail": "history rewritten", "rewritten": True,
+                             "expected_seq": max(self.held) + 1}
+            self.held[seq] = e["entry_hash"]
+            self.leaves.append(leaf_for(payload["machine"], e))
+            new.append((seq, len(self.leaves) - 1))
+        tree = merkle.Tree(list(self.leaves))
+        last = max(self.held)
+        return 200, {"accepted": len(new), "last_seq": last, "last_hash": self.held[last],
+                     "checkpoint": self.note(),
+                     "receipts": [{"seq": s, "index": i, "proof": b64(tree.inclusion_proof(i))}
+                                  for s, i in new]}
+
+
+def _room(tmp_path, mode="required", cloud=None, log_key=True, **witness):
+    cfg = Config()
+    cfg.cloud.url, cfg.cloud.api_key, cfg.cloud.machine = "http://cloud.test", "tgk_x", "m1"
+    cloud = cloud or FakeCloud()
+    cfg.cloud.log_key = cloud.key.public_b64 if log_key else ""
+    cfg.witness.mode = mode
+    for k, v in witness.items():
+        setattr(cfg.witness, k, v)
+    return GuardRoom(tmp_path / "state", cfg, transport=cloud), cloud
+
+
+def _decide(room, command):
+    reply = room.handle({"op": "decide", "payload": {"tool_name": "Bash",
+                                                     "tool_input": {"command": command}}},
+                        caller_uid=501, admin=False)
+    out = reply["response"]["hookSpecificOutput"]
+    return out["permissionDecision"], out["permissionDecisionReason"]
+
+
+# -- required: no receipt, no action -------------------------------------------
+
+
+def test_an_allow_waits_for_its_own_receipt(tmp_path):
+    room, cloud = _room(tmp_path)
+    assert _decide(room, "npm test")[0] == "allow"
+    seq = max(room.ledger.seq_of.values())
+    assert room.syncer.witnessed_seq >= seq
+    receipts = sync.receipts_path(room.ledger).read_text().splitlines()
+    assert seq in [json.loads(x)["seq"] for x in receipts]
+    assert room.syncer.status()["backlog"] == 0
+
+
+def test_cloud_down_means_deny_and_the_log_says_so(tmp_path):
+    room, cloud = _room(tmp_path)
+    cloud.down = True
+    permission, reason = _decide(room, "npm test")
+    assert permission == "deny" and "no receipt, no action" in reason
+    last = AuditLedger(room.ledger.path).read_all()[-1]
+    assert last["kind"] == "resolution" and last["outcome"] == "denied"
+    assert last["approver"]["id"] == "trustgate-witness"
+
+
+def test_receipts_nobody_can_check_are_not_receipts(tmp_path):
+    room, _ = _room(tmp_path, log_key=False)
+    permission, reason = _decide(room, "npm test")
+    assert permission == "deny" and "log_key" in reason
+
+
+def test_a_forked_cloud_stops_all_allows(tmp_path):
+    room, cloud = _room(tmp_path)
+    assert _decide(room, "npm test")[0] == "allow"
+    cloud.fork()
+    permission, reason = _decide(room, "ls")
+    assert permission == "deny" and "rewritten or forked" in reason
+
+
+def test_blocks_do_not_need_the_cloud(tmp_path):
+    room, cloud = _room(tmp_path)
+    cloud.down = True
+    permission, reason = _decide(room, "cat .env")
+    assert permission == "deny" and "receipt" not in reason
+    assert AuditLedger(room.ledger.path).read_all()[-1]["kind"] == "decision"
+
+
+def test_exp3_4_a_witnessed_action_cannot_vanish_from_the_tail(tmp_path):
+    """The review's tail rewrite: drop an action from the local log, then sync."""
+    room, cloud = _room(tmp_path)
+    assert _decide(room, "npm test")[0] == "allow"
+    assert _decide(room, "git push origin main")[0] == "allow"  # receipted before it ran
+    lines = room.ledger.path.read_text().splitlines()
+    room.ledger.path.write_text("\n".join(lines[:-1]) + "\n")  # it "never happened"
+    # The next action is the first line the Cloud sees after the rewrite. It
+    # no longer links to what the Cloud holds, so the rewrite is caught, and
+    # in required mode that action itself is refused.
+    permission, reason = _decide(room, "ls")
+    assert permission == "deny"
+    assert room.syncer.last.rejected and "rewritten" in room.syncer.last.error
+
+
+# -- budget ----------------------------------------------------------------------
+
+
+def test_budget_allows_a_small_backlog_then_asks(tmp_path):
+    room, cloud = _room(tmp_path, mode="budget", budget_entries=2)
+    cloud.down = True
+    room.syncer.push_now()  # the start-up line counts against the budget too
+    answers = [_decide(room, f"echo {i}")[0] for i in range(4)]
+    assert answers[0] == "allow" and "ask" in answers
+    cloud.down = False
+    room.syncer.push_now()
+    assert room.syncer.backlog() == 0
+    assert _decide(room, "echo after")[0] == "allow"
+
+
+def test_budget_also_has_a_time_limit(tmp_path):
+    room, cloud = _room(tmp_path, mode="budget", budget_entries=100, budget_seconds=0.1)
+    cloud.down = True
+    _decide(room, "echo 1")
+    room.syncer.started_at = room.syncer.last_ok_at = time.time() - 5
+    assert _decide(room, "echo 2")[0] == "ask"
+
+
+# -- plumbing ---------------------------------------------------------------------
+
+
+def test_off_mode_never_waits(tmp_path):
+    room, cloud = _room(tmp_path, mode="off")
+    cloud.down = True
+    assert _decide(room, "npm test")[0] == "allow"
+
+
+def test_the_background_syncer_ships_without_any_decision(tmp_path):
+    from trustgate.guardroom import daemon
+
+    room, cloud = _room(tmp_path, mode="off", sync_interval=0.5)
+    import threading
+
+    threading.Thread(target=room.syncer.run, daemon=True).start()
+    room.handle({"op": "decide", "payload": {"tool_name": "Bash",
+                                             "tool_input": {"command": "ls"}}}, 501, False)
+    for _ in range(40):
+        if room.syncer.witnessed_seq >= 1:
+            break
+        time.sleep(0.1)
+    room.syncer.stop()
+    assert room.syncer.witnessed_seq >= 1
+    assert daemon  # imported for its side effect of loading the module
+
+
+def test_the_cloud_key_comes_from_the_private_state_folder(tmp_path):
+    state = tmp_path / "state"
+    state.mkdir()
+    (state / "cloud.key").write_text("tgk_from_file\n")
+    cfg = Config()
+    cfg.cloud.url = "http://cloud.test"
+    room = GuardRoom(state, cfg)
+    assert room.cfg.cloud.api_key == "tgk_from_file"
+
+
+@pytest.mark.parametrize("written,expected", [("off", "off"), ("budget", "budget"),
+                                              ("required", "required"), ("reqired", "required")])
+def test_witness_mode_from_config_fails_closed_on_typos(tmp_path, written, expected):
+    path = tmp_path / "config.toml"
+    path.write_text(f'[witness]\nmode = "{written}"\n')
+    assert Config.load(path).witness.mode == expected
+
+
+def test_status_reports_the_witness(tmp_path):
+    room, _ = _room(tmp_path)
+    _decide(room, "npm test")
+    status = room.handle({"op": "status"}, 501, False)["witness"]
+    assert status["mode"] == "required" and status["cloud"] and status["checks_receipts"]
+    assert status["backlog"] == 0 and status["last_error"] == ""
