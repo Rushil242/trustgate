@@ -84,7 +84,23 @@ class Signer:
         return base64.b64encode(self.public_raw).decode("ascii")
 
     def sign(self, entry_hash: str) -> str:
-        return base64.b64encode(self._key.sign(entry_hash.encode("ascii"))).decode("ascii")
+        return base64.b64encode(self.sign_bytes(entry_hash.encode("ascii"))).decode("ascii")
+
+    def sign_bytes(self, data: bytes) -> bytes:
+        """Raw Ed25519 signature over `data` (64 bytes)."""
+        return self._key.sign(data)
+
+
+def check_signature_bytes(public_raw: bytes, data: bytes, sig: bytes) -> bool:
+    """Whether `sig` is the Ed25519 signature of `public_raw` over `data`."""
+    _, _, public_cls = _crypto()
+    from cryptography.exceptions import InvalidSignature
+
+    try:
+        public_cls.from_public_bytes(public_raw).verify(sig, data)
+        return True
+    except (InvalidSignature, ValueError):
+        return False
 
 
 def check_signature(public_b64: str, entry_hash: str, sig_b64: str) -> bool:
