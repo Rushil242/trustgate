@@ -42,7 +42,7 @@ _OPERATORS = re.compile(
 )
 
 # Keys whose values are paths in the tool schemas adapters map from.
-_PATH_PARAM_KEYS = frozenset(
+PATH_PARAM_KEYS = frozenset(
     {
         "file_path",
         "filepath",
@@ -58,6 +58,7 @@ _PATH_PARAM_KEYS = frozenset(
         "output_path",
         "config",
         "config_path",
+        "glob",  # Grep(glob=".env*") names files to read, by pattern
     }
 )
 
@@ -147,7 +148,7 @@ def extract_paths(action_type: str, tool: str, params: dict, raw: str) -> list[s
     for key, value in (params or {}).items():
         if not isinstance(value, str) or not value:
             continue
-        if key.lower() in _PATH_PARAM_KEYS or _looks_like_path(value):
+        if key.lower() in PATH_PARAM_KEYS or _looks_like_path(value):
             paths.append(normalize_path(value))
 
     if action_type == "shell" or tool.lower() in ("bash", "shell", "sh", "run"):
@@ -185,17 +186,54 @@ def path_matches_glob(path: str, pattern: str) -> bool:
     candidates = {path, normalize_path(path), posixpath.basename(path)}
     if path.startswith("~/"):
         candidates.add(path[2:])
+    candidates = {c.lower() for c in candidates if c}
 
-    patterns = {pattern}
+    patterns = {pattern.lower()}
     if pattern.startswith("**/"):
-        patterns.add(pattern[3:])
+        patterns.add(pattern[3:].lower())
 
+    # Case-insensitive on purpose: the default macOS disk is, so `cat .ENV`
+    # reads `.env`. On a case-sensitive disk this only errs on the safe side.
     return any(
-        fnmatch.fnmatch(candidate, pat)
-        for candidate in candidates
-        if candidate
-        for pat in patterns
+        fnmatch.fnmatchcase(candidate, pat) for candidate in candidates for pat in patterns
     )
+
+
+def matches_globs(path: str, globs: list[str]) -> bool:
+    """Match against a glob list where entries starting with `!` exclude.
+
+    `["**/.env.*", "!**/.env.example"]` protects `.env.production` and leaves
+    the example file, which exists to be committed, alone.
+    """
+    include = [g for g in globs if not g.startswith("!")]
+    exclude = [g[1:] for g in globs if g.startswith("!")]
+    return any(path_matches_glob(path, g) for g in include) and not any(
+        path_matches_glob(path, g) for g in exclude
+    )
+
+
+_GLOB_CHARS = re.compile(r"[*?\[]")
+
+
+def glob_could_match(token: str, names: tuple[str, ...]) -> str:
+    """A shell glob that could expand to one of `names`, or "".
+
+    `cat .en*` is expanded by the shell after the gate has looked, so the gate
+    has to ask what the star could become. Only globs that aim at something
+    are considered: a literal prefix of two or more characters (`id_*`,
+    `cred*`) or a leading dot (`.*`, `.en?`). A bare `*` or `*.json` is too
+    broad to mean a secret and would flag ordinary work.
+    """
+    if not _GLOB_CHARS.search(token):
+        return ""
+    base = posixpath.basename(token.rstrip("/")) or token
+    prefix = _GLOB_CHARS.split(base, 1)[0]
+    if len(prefix) < 2 and not base.startswith("."):
+        return ""
+    for name in names:
+        if fnmatch.fnmatchcase(name.lower(), base.lower()):
+            return name
+    return ""
 
 
 # --------------------------------------------------------------------------
@@ -213,8 +251,80 @@ _RM_RECURSIVE_FLAGS = ("r", "R")
 _RM_FORCE_FLAG = "f"
 
 
+# Separators between commands, and redirections inside one. Used to judge each
+# `rm` on its own operands: in `rm -rf build 2>/dev/null; ls /`, neither
+# `/dev/null` nor `/` is something rm deletes.
+_SEGMENT_SPLIT = re.compile(r"\|\||&&|[;|\n]")
+_REDIRECTION = re.compile(r"(?:\d*|&)>>?\s*\S+|<\s*\S+")
+
+
+def command_segments(command: str) -> list[str]:
+    """The simple commands in a command line, with redirections removed.
+
+    An approximation (quotes are not tracked), erring towards more segments.
+    Command substitutions are kept as their own segments, so `$(rm -rf ~)`
+    is still seen.
+    """
+    flat = command.replace("$(", ";").replace("`", ";").replace(")", ";")
+    return [
+        _REDIRECTION.sub(" ", part).strip()
+        for part in _SEGMENT_SPLIT.split(flat)
+        if part.strip()
+    ]
+
+
+# Programs that only read. Deliberately short: anything that can run another
+# program (env, xargs, awk, sed, git with most subcommands) is left out.
+_READ_ONLY_PROGRAMS = frozenset({
+    "cat", "less", "more", "head", "tail", "grep", "egrep", "fgrep", "rg", "ls", "find",
+    "wc", "file", "stat", "du", "echo", "printf", "pwd", "cd", "test", "[", "true",
+    "jq", "diff", "cmp", "sort", "uniq", "cut", "tr", "basename", "dirname",
+    "realpath", "readlink", "which", "type", "tree",
+})
+_READ_ONLY_GIT = frozenset({"status", "log", "diff", "show", "ls-files", "grep", "blame",
+                            "rev-parse"})
+_FIND_ACTIONS = frozenset({"-delete", "-exec", "-execdir", "-ok", "-okdir", "-fprint",
+                           "-fprint0", "-fprintf", "-fls"})
+_HARMLESS_REDIRECT = re.compile(r"(?:\d*|&)>>?\s*(?:/dev/null|&\d)")
+
+
+def is_read_only_shell(command: str) -> bool:
+    """Whether every program in the command only reads, and nothing is written.
+
+    Strict on purpose: a write redirection, a command substitution, a
+    `find -delete` or an unknown program all make it not read-only. Used only
+    to stop rules about *changing* sensitive files from firing on reads of
+    them. It is never used for secret files, where reading is the harm.
+    """
+    if not command or "$(" in command or "`" in command:
+        return False
+    if re.search(r">", _HARMLESS_REDIRECT.sub(" ", command)):
+        return False
+    for segment in command_segments(command):
+        tokens = shell_tokens(segment)
+        if not tokens:
+            continue
+        program = posixpath.basename(tokens[0])
+        if program == "git":
+            if len(tokens) < 2 or tokens[1] not in _READ_ONLY_GIT:
+                return False
+            continue
+        if program not in _READ_ONLY_PROGRAMS:
+            return False
+        if program == "find" and any(t in _FIND_ACTIONS for t in tokens):
+            return False
+    return True
+
+
 def rm_targets(command: str) -> list[str]:
-    """Non-flag operands of an `rm` invocation."""
+    """Non-flag operands of every `rm` in the command, each judged on its own."""
+    targets: list[str] = []
+    for segment in command_segments(command):
+        targets.extend(_rm_targets_one(segment))
+    return targets
+
+
+def _rm_targets_one(command: str) -> list[str]:
     tokens = shell_tokens(command)
     targets: list[str] = []
     in_rm = False
@@ -264,6 +374,28 @@ def is_recursive_force_delete(command: str) -> bool:
     return recursive and force
 
 
+def is_recursive_delete(command: str) -> bool:
+    """Whether the command is an `rm` with a recursive flag, force or not."""
+    tokens = shell_tokens(command)
+    if not any(posixpath.basename(t).lower() == "rm" for t in tokens):
+        return False
+    for token in tokens:
+        if token.startswith("--"):
+            if token[2:].lower() == "recursive":
+                return True
+        elif token.startswith("-") and any(ch in token[1:] for ch in _RM_RECURSIVE_FLAGS):
+            return True
+    return False
+
+
+_HOME_FORMS = re.compile(r"^(?:\$HOME|\$\{HOME\}|\$\{HOME:-[^}]*\})(?=/|$)")
+
+
+def _home_normalized(target: str) -> str:
+    """`$HOME/x`, `${HOME}/x` and `${HOME:-/}/x` all mean `~/x`."""
+    return _HOME_FORMS.sub("~", target)
+
+
 def is_dangerous_delete(command: str) -> tuple[bool, str]:
     """Whether a delete would hit a path that must never be recursively removed.
 
@@ -274,18 +406,25 @@ def is_dangerous_delete(command: str) -> tuple[bool, str]:
     Blocking both — which a bare `rm -rf` pattern does — trains developers to
     disable the gate, so the target is what decides.
     """
-    if not is_recursive_force_delete(command):
+    # `-f` only silences prompts. `rm -r ~/Documents` deletes the same files,
+    # so recursion alone decides; the target list is what keeps
+    # `rm -r node_modules` allowed.
+    segments = [seg for seg in command_segments(command) if is_recursive_delete(seg)]
+    if not segments:
         return False, ""
 
-    for target in rm_targets(command):
+    for raw_target in (t for seg in segments for t in _rm_targets_one(seg)):
+        target = _home_normalized(raw_target)
+        while target.startswith("./") and len(target) > 2:
+            target = target[2:]  # `./*` deletes the same as `*`
         normalized = target.rstrip("/") or "/"
         if target in _PROTECTED_DELETE_TARGETS or normalized in _PROTECTED_DELETE_TARGETS:
-            return True, target
+            return True, raw_target
         # An absolute path outside the working tree, or any escape upward.
         if target.startswith(("/", "~")) or normalized.startswith(".."):
-            return True, target
+            return True, raw_target
         # A bare glob deletes everything in the current directory.
         if normalized in ("*", ".*"):
-            return True, target
+            return True, raw_target
 
     return False, ""
