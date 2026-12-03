@@ -118,6 +118,13 @@ class GuardRoom:
         self.ledger = IndexedLedger(self.cfg.audit_path, signer=self._signer())
         self._lock = threading.Lock()
         self.engine = self._build_engine()
+        self.waiting: set[str] = set()
+        """Request ids a remote-mode decision is holding right now."""
+        if self.ledger.signer is None:
+            import sys
+
+            print("trustgated: WARNING: no signing key (install trustgate[guardroom]); "
+                  "log entries will not be signed", file=sys.stderr)
         self._record_policy_at_start()
 
     # -- building ---------------------------------------------------------
@@ -169,22 +176,34 @@ class GuardRoom:
         allowed = ADMIN_OPS if admin else AGENT_OPS
         if op not in allowed:
             return {"ok": False, "error": f"operation {op!r} is not allowed on this socket"}
+        # Set by the socket, never by the client: which socket the call came in on.
+        request = {**request, "_admin": admin}
         try:
             return getattr(self, "op_" + op.replace("-", "_"))(request, caller_uid)
         except Exception as exc:  # noqa: BLE001 - the daemon must keep running
             return {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
 
     def op_pending(self, request: dict, caller_uid: int | None) -> dict:
-        """Held actions nobody has answered: id, time, redacted action, rule.
+        """Actions held right now, waiting for an answer on the admin socket.
 
-        Safe on agent.sock: it shows only what the log already stores in the
-        clear (the redacted summary), and knowing an id lets nobody approve it.
+        With `all`, also escalations that never got any recorded answer. In
+        local approval mode those were shown to the person as Claude Code's
+        own prompt; when the person says no there, Claude Code sends no event,
+        so they stay unanswered in the log although nothing is waiting.
+
+        On agent.sock each caller sees only its own actions. Knowing an id
+        lets nobody approve it; only admin.sock can.
         """
+        show_all = bool(request.get("all"))
+        me = f"unix:{caller_uid}"
         answered = set(self.ledger._answers)
         items = []
         for entry in self.ledger.open_escalations():
             rid = entry.get("request_id", "")
-            if rid in answered:
+            if rid in answered or (not show_all and rid not in self.waiting):
+                continue
+            caller = (entry.get("principal") or {}).get("id", "")
+            if not request.get("_admin") and caller != me:
                 continue
             reasons = entry.get("reasons") or []
             items.append({
@@ -193,7 +212,8 @@ class GuardRoom:
                 "ts": entry.get("ts"),
                 "action": entry.get("action_redacted", ""),
                 "rule": reasons[0].get("rule_id", "") if reasons else "",
-                "caller": (entry.get("principal") or {}).get("id", ""),
+                "caller": caller,
+                "waiting_now": rid in self.waiting,
             })
         return {"ok": True, "pending": items}
 
@@ -230,8 +250,12 @@ class GuardRoom:
                 from trustgate.core.sync import CloudResolutions
 
                 source = CloudResolutions(self.cfg.cloud, self.ledger)
-            return {"ok": True, "response": hook_mod._await_remote_decision(
-                decision, self.cfg, source=source)}
+            self.waiting.add(decision.request_id)
+            try:
+                response = hook_mod._await_remote_decision(decision, self.cfg, source=source)
+            finally:
+                self.waiting.discard(decision.request_id)
+            return {"ok": True, "response": response}
         return {"ok": True, "response": hook_mod.to_hook_response(decision)}
 
     def op_observe(self, request: dict, caller_uid: int | None) -> dict:

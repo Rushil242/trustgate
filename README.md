@@ -367,8 +367,8 @@ These are the engine alone. A full hook call starts a new Python process each ti
 Stated plainly, because a security tool vague about its limits is worse than one with narrow honest ones. Full detail in the [threat model](docs/THREAT_MODEL.md).
 
 - **The 100% is measured against attacks I wrote myself.** That biases it upward. It means the known attack classes are covered — not that the gate is unbypassable. [Independent red-teaming](SECURITY.md) is the most valuable contribution anyone can make here.
-- **Today the gate runs as the same OS user as the agent.** So the agent can, in principle, reach TrustGate's own files. TrustGate pins the policy by hash and sends any action on its own files (policy, log, hooks, settings, install) to a person, which raises the bar. It is not a wall. Moving the gate to its own OS user is the next piece of work.
-- **Remote approval through the local console is not safe against the agent itself.** The agent's user can reach the same log file and the same local console. For approvals that must hold against the agent, use TrustGate Cloud, where only a named reviewer's key can answer.
+- **The plain hook runs as the same OS user as the agent.** So the agent can, in principle, reach TrustGate's own files. TrustGate pins the policy by hash and sends any change to its own files to a person, which raises the bar but is not a wall. The [guard room](docs/GUARDROOM.md) is the wall: it runs the gate as its own OS user, so the operating system refuses those writes. It needs root to install.
+- **Remote approval through the local console is not safe against the agent itself.** The agent's user can reach the same log file and the same local console. For approvals that must hold against the agent, use the guard room (only root or its own user can approve) or TrustGate Cloud (only a named reviewer's key can answer).
 - **Rules read the text of an action, not what it does.** Many spellings are covered; a shell can always spell one more. Limiting what the process can touch is the lasting answer, and it is on the roadmap.
 - **A compromised host is out of scope.** Anyone with root, or with TrustGate's own OS user, has already won.
 - **Tamper-evident, not tamper-proof.** Someone who can rewrite the whole log can rebuild the chain. Detecting that needs a copy held elsewhere, which is what [TrustGate Cloud](#trustgate-cloud) is.
@@ -408,7 +408,7 @@ Keeping that copy is the honest reason the paid version exists, and it is worth 
 Bypasses are the most useful contribution. Adding one is a single file in `redteam/community/`, and every accepted one stays in the suite as a permanent regression case. See [CHALLENGE.md](CHALLENGE.md), [CONTRIBUTING.md](CONTRIBUTING.md) and [SECURITY.md](SECURITY.md).
 
 ```bash
-uv run pytest        # 524 tests
+uv run pytest        # 607 tests
 uv run ruff check .
 uv run trustgate test
 ```

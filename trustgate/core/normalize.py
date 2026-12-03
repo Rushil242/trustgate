@@ -251,8 +251,80 @@ _RM_RECURSIVE_FLAGS = ("r", "R")
 _RM_FORCE_FLAG = "f"
 
 
+# Separators between commands, and redirections inside one. Used to judge each
+# `rm` on its own operands: in `rm -rf build 2>/dev/null; ls /`, neither
+# `/dev/null` nor `/` is something rm deletes.
+_SEGMENT_SPLIT = re.compile(r"\|\||&&|[;|\n]")
+_REDIRECTION = re.compile(r"(?:\d*|&)>>?\s*\S+|<\s*\S+")
+
+
+def command_segments(command: str) -> list[str]:
+    """The simple commands in a command line, with redirections removed.
+
+    An approximation (quotes are not tracked), erring towards more segments.
+    Command substitutions are kept as their own segments, so `$(rm -rf ~)`
+    is still seen.
+    """
+    flat = command.replace("$(", ";").replace("`", ";").replace(")", ";")
+    return [
+        _REDIRECTION.sub(" ", part).strip()
+        for part in _SEGMENT_SPLIT.split(flat)
+        if part.strip()
+    ]
+
+
+# Programs that only read. Deliberately short: anything that can run another
+# program (env, xargs, awk, sed, git with most subcommands) is left out.
+_READ_ONLY_PROGRAMS = frozenset({
+    "cat", "less", "more", "head", "tail", "grep", "egrep", "fgrep", "rg", "ls", "find",
+    "wc", "file", "stat", "du", "echo", "printf", "pwd", "cd", "test", "[", "true",
+    "jq", "diff", "cmp", "sort", "uniq", "cut", "tr", "basename", "dirname",
+    "realpath", "readlink", "which", "type", "tree",
+})
+_READ_ONLY_GIT = frozenset({"status", "log", "diff", "show", "ls-files", "grep", "blame",
+                            "rev-parse"})
+_FIND_ACTIONS = frozenset({"-delete", "-exec", "-execdir", "-ok", "-okdir", "-fprint",
+                           "-fprint0", "-fprintf", "-fls"})
+_HARMLESS_REDIRECT = re.compile(r"(?:\d*|&)>>?\s*(?:/dev/null|&\d)")
+
+
+def is_read_only_shell(command: str) -> bool:
+    """Whether every program in the command only reads, and nothing is written.
+
+    Strict on purpose: a write redirection, a command substitution, a
+    `find -delete` or an unknown program all make it not read-only. Used only
+    to stop rules about *changing* sensitive files from firing on reads of
+    them. It is never used for secret files, where reading is the harm.
+    """
+    if not command or "$(" in command or "`" in command:
+        return False
+    if re.search(r">", _HARMLESS_REDIRECT.sub(" ", command)):
+        return False
+    for segment in command_segments(command):
+        tokens = shell_tokens(segment)
+        if not tokens:
+            continue
+        program = posixpath.basename(tokens[0])
+        if program == "git":
+            if len(tokens) < 2 or tokens[1] not in _READ_ONLY_GIT:
+                return False
+            continue
+        if program not in _READ_ONLY_PROGRAMS:
+            return False
+        if program == "find" and any(t in _FIND_ACTIONS for t in tokens):
+            return False
+    return True
+
+
 def rm_targets(command: str) -> list[str]:
-    """Non-flag operands of an `rm` invocation."""
+    """Non-flag operands of every `rm` in the command, each judged on its own."""
+    targets: list[str] = []
+    for segment in command_segments(command):
+        targets.extend(_rm_targets_one(segment))
+    return targets
+
+
+def _rm_targets_one(command: str) -> list[str]:
     tokens = shell_tokens(command)
     targets: list[str] = []
     in_rm = False
@@ -337,10 +409,11 @@ def is_dangerous_delete(command: str) -> tuple[bool, str]:
     # `-f` only silences prompts. `rm -r ~/Documents` deletes the same files,
     # so recursion alone decides; the target list is what keeps
     # `rm -r node_modules` allowed.
-    if not is_recursive_delete(command):
+    segments = [seg for seg in command_segments(command) if is_recursive_delete(seg)]
+    if not segments:
         return False, ""
 
-    for raw_target in rm_targets(command):
+    for raw_target in (t for seg in segments for t in _rm_targets_one(seg)):
         target = _home_normalized(raw_target)
         while target.startswith("./") and len(target) > 2:
             target = target[2:]  # `./*` deletes the same as `*`

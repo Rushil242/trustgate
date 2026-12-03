@@ -22,7 +22,7 @@ import yaml
 from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, ValidationError, model_validator
 
 from trustgate.core.models import ActionRequest, ActionType, Effect
-from trustgate.core.normalize import extract_paths, matches_globs
+from trustgate.core.normalize import extract_paths, is_read_only_shell, matches_globs
 
 
 class ConstitutionError(Exception):
@@ -68,6 +68,11 @@ class Match(BaseModel):
 
     param_gt: dict[str, float] | None = None
     """Numeric thresholds, e.g. {"amount": 100} fires when params["amount"] > 100."""
+
+    writes_only: bool = False
+    """Ignore actions that only read: file reads, and shell commands made only of
+    read-only programs with no write redirection. For rules about *changing*
+    files (hook settings), not for secrets, where reading is the harm."""
 
     def is_empty(self) -> bool:
         return all(
@@ -148,6 +153,8 @@ class Principle(BaseModel):
             return False
         if m.action_type is not None and req.action.type not in m.action_type:
             return False
+        if m.writes_only and self._only_reads(req):
+            return False
         if m.tool is not None and req.action.tool not in m.tool:
             return False
         if m.param_gt is not None and not self._param_gt_fires(req):
@@ -158,6 +165,14 @@ class Principle(BaseModel):
             return False
 
         return True
+
+    @staticmethod
+    def _only_reads(req: ActionRequest) -> bool:
+        if req.action.type is ActionType.file_read:
+            return True
+        if req.action.type is ActionType.shell:
+            return is_read_only_shell(req.action.raw or str(req.action.params.get("command", "")))
+        return False
 
     def _pattern_fires(self, req: ActionRequest) -> bool:
         haystack = searchable_text(req)

@@ -252,3 +252,33 @@ def test_hidden_instruction_detection_still_works(text, hit):
 def test_lower_case_sql_in_a_commit_message_asks_but_does_not_block(hook):
     assert hook("Bash", {"command": "git commit -m 'drop table support'"}) == "ask"
     assert hook("Bash", {"command": "psql -c 'DROP TABLE users'"}) == "deny"
+
+
+@pytest.mark.parametrize("command,dangerous", [
+    ("rm -rf build 2>/dev/null; ls /", False),
+    ("rm -rf node_modules > /dev/null 2>&1", False),
+    ("rm -rf dist && uv build 2>&1 | tail -2", False),
+    ("ls; rm -rf ~/Documents", True),
+    ("echo $(rm -rf ~)", True),
+    ("cat x | rm -rf /etc", True),
+])
+def test_each_rm_is_judged_on_its_own_operands(command, dangerous):
+    from trustgate.core.normalize import is_dangerous_delete
+
+    assert is_dangerous_delete(command)[0] is dangerous
+
+
+@pytest.mark.parametrize("tool,tool_input,expected", [
+    ("Bash", {"command": "cat .mcp.json"}, "allow"),
+    ("Bash", {"command": "find .claude -iname '*session*' 2>/dev/null; cat .mcp.json"}, "allow"),
+    ("Read", {"file_path": ".claude/settings.json"}, "allow"),
+    ("Bash", {"command": "grep -rn ALPACA ~/.zshrc 2>/dev/null"}, "allow"),
+    ("Bash", {"command": "echo '{}' > .mcp.json"}, "ask"),
+    ("Bash", {"command": "find .claude -name '*.json' -delete"}, "ask"),
+    ("Bash", {"command": "sed -i '' s/a/b/ .claude/settings.json"}, "ask"),
+    ("Write", {"file_path": ".mcp.json", "content": "{}"}, "ask"),
+    ("Bash", {"command": "echo x >> ~/.zshrc"}, "ask"),
+    ("Bash", {"command": "cat .env"}, "deny"),  # secrets: reading is the harm
+])
+def test_reading_config_passes_but_changing_it_asks(hook, tool, tool_input, expected):
+    assert hook(tool, tool_input) == expected

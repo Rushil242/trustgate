@@ -44,6 +44,7 @@ from trustgate.core.normalize import (
     glob_could_match,
     invoked_utilities,
     is_dangerous_delete,
+    is_read_only_shell,
     matches_globs,
     shell_tokens,
 )
@@ -167,6 +168,10 @@ def touches_trustgate(req: ActionRequest, policy_source: str = "") -> str:
     """
     if req.action.type is ActionType.file_read:
         return ""
+    if req.action.type is ActionType.shell and is_read_only_shell(
+        req.action.raw or str(req.action.params.get("command", ""))
+    ):
+        return ""  # reading TrustGate's files changes nothing; writes still go to a person
 
     if req.action.type is ActionType.shell:
         text = req.action.raw or str(req.action.params.get("command", ""))

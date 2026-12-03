@@ -404,7 +404,9 @@ def cmd_guardroom(args: argparse.Namespace) -> int:
 
     admin_ops = ("resolve", "policy-install")
     sock = run / ("admin.sock" if args.action in admin_ops else "agent.sock")
-    message = {"op": "pending" if args.action == "pending" else "status"}
+    message = {"op": "status"}
+    if args.action == "pending":
+        message = {"op": "pending", "all": args.all}
     if args.action == "policy-install":
         if not args.policy:
             print("policy-install needs --policy FILE and --by NAME", file=sys.stderr)
@@ -423,9 +425,15 @@ def cmd_guardroom(args: argparse.Namespace) -> int:
     if args.action == "pending" and reply.get("ok"):
         items = reply.get("pending", [])
         if not items:
-            print("nothing is waiting for an answer")
+            print("nothing is waiting for an answer"
+                  + ("" if args.all else " (--all also lists old unanswered escalations)"))
+        if items and args.all:
+            print("Not waiting now means: it was shown as Claude Code's own prompt and never\n"
+                  "ran or was refused there. Claude Code does not report a 'no' to hooks.\n")
         for item in items:
-            print(f"{item['request_id']}  {item['rule']:<28} {item['caller']:<10} {item['action']}")
+            flag = "WAITING " if item.get("waiting_now") else "        "
+            print(f"{flag}{item['request_id']}  {item['rule']:<28} {item['caller']:<10} "
+                  f"{item['action'][:120]}")
         if items:
             print("\napprove or deny with:\n  sudo trustgate-admin guardroom resolve --prod "
                   "REQUEST_ID approved|denied --approver \"Your Name\"")
@@ -712,7 +720,9 @@ def build_parser() -> argparse.ArgumentParser:
 
     gr_cmd("serve", "run the daemon")
     gr_cmd("status", "ask the daemon how it is running")
-    gr_cmd("pending", "list held actions and their request ids")
+    p_pend = gr_cmd("pending", "list actions held now, waiting for an admin answer")
+    p_pend.add_argument("--all", action="store_true",
+                        help="also list old escalations that never got an answer")
     p_res = gr_cmd("resolve", "approve or deny a held action (admin socket)")
     p_res.add_argument("request_id", help="the escalation's request id")
     p_res.add_argument("outcome", choices=["approved", "denied"])

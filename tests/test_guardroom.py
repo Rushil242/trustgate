@@ -306,13 +306,55 @@ def test_pending_lists_held_actions_and_the_hook_names_the_id(room, tmp_path, ca
     assert out["permissionDecision"] == "ask" and "(request " in out["permissionDecisionReason"]
     rid = out["permissionDecisionReason"].split("(request ")[1].split(")")[0]
 
-    items = daemon.request(run / "agent.sock", {"op": "pending"})["pending"]
-    assert [i["request_id"] for i in items] == [rid]
+    # Local mode: shown as Claude Code's own prompt, so nothing waits on the admin.
+    assert daemon.request(run / "agent.sock", {"op": "pending"})["pending"] == []
+    items = daemon.request(run / "agent.sock", {"op": "pending", "all": True})["pending"]
+    assert [i["request_id"] for i in items] == [rid] and not items[0]["waiting_now"]
     assert items[0]["rule"] == "prod-changes-need-approval"
 
-    assert cli.main(["guardroom", "pending", "--run", str(run)]) == 0
+    assert cli.main(["guardroom", "pending", "--all", "--run", str(run)]) == 0
     assert rid in capsys.readouterr().out
 
     daemon.request(run / "admin.sock", {"op": "resolve", "request_id": rid,
                                         "outcome": "denied", "approver": "p"})
+    assert daemon.request(run / "agent.sock", {"op": "pending", "all": True})["pending"] == []
+
+
+def test_pending_shows_a_remote_wait_while_it_waits(room, tmp_path):
+    _state, run, cfg, _ = room
+    cfg.approval.mode, cfg.approval.timeout, cfg.approval.poll_interval = "remote", 10, 0.05
+    hook = _thin_copy(tmp_path, run)
+    seen = {}
+
+    def look_then_deny():
+        for _ in range(100):
+            time.sleep(0.05)
+            items = daemon.request(run / "agent.sock", {"op": "pending"})["pending"]
+            if items:
+                seen["items"] = items
+                daemon.request(run / "admin.sock", {"op": "resolve", "outcome": "denied",
+                                                    "request_id": items[0]["request_id"],
+                                                    "approver": "p"})
+                return
+
+    threading.Thread(target=look_then_deny).start()
+    assert _run_hook(hook, "Bash", {"command": "terraform destroy"})["permissionDecision"] == "deny"
+    assert seen["items"][0]["waiting_now"] is True
     assert daemon.request(run / "agent.sock", {"op": "pending"})["pending"] == []
+
+
+def test_pending_on_the_agent_socket_shows_only_your_own_actions(room):
+    _state, run, _cfg, servers = room
+    room_obj = servers[0].room
+    from trustgate.core.models import Action, ActionRequest, ActionType, Decision, Effect
+
+    req = ActionRequest(surface="coding",
+                        action=Action(type=ActionType.shell, tool="Bash", raw="terraform destroy"))
+    req.principal.id = "unix:99999"  # another user on the same machine
+    room_obj.ledger.write(req, Decision(request_id=req.request_id, effect=Effect.escalate))
+    mine = daemon.request(run / "agent.sock", {"op": "pending", "all": True})["pending"]
+    assert all(i["caller"] != "unix:99999" for i in mine)
+    everyone = daemon.request(run / "admin.sock", {"op": "pending", "all": True})["pending"]
+    assert any(i["caller"] == "unix:99999" for i in everyone)
+    forged = daemon.request(run / "agent.sock", {"op": "pending", "all": True, "_admin": True})
+    assert all(i["caller"] != "unix:99999" for i in forged["pending"])

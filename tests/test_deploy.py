@@ -133,7 +133,7 @@ def test_the_agent_cannot_run_guardroom_commands_itself(tmp_path, monkeypatch):
     cfg.audit_path = str(tmp_path / "a.jsonl")
     for command in ("sudo trustgate-admin guardroom resolve --prod r1 approved --approver me",
                     "trustgate guardroom policy-install --prod --policy p.yaml --by me",
-                    "cat '/Library/Application Support/ClaudeCode/managed-settings.json'",
+                    "cp /tmp/x '/Library/Application Support/ClaudeCode/managed-settings.json'",
                     "rm /etc/claude-code/managed-settings.d/50-trustgate.json"):
         out = decide({"tool_name": "Bash", "tool_input": {"command": command}}, config=cfg)
         assert out["hookSpecificOutput"]["permissionDecision"] in ("ask", "deny"), command

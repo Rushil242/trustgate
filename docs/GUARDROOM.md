@@ -63,6 +63,7 @@ it starts the daemon and checks that it answers you at level 1.
 Day to day:
 
 ```bash
+trustgate-admin guardroom pending --prod   # actions held right now, with their ids
 sudo trustgate-admin guardroom resolve --prod REQUEST_ID approved --approver "Your Name"
 sudo trustgate-admin guardroom policy-install --prod --policy new.yaml --by "Your Name"
 trustgate-admin guardroom status --prod      # includes the public key
@@ -72,6 +73,14 @@ Set `Defaults timestamp_timeout=0` with `visudo`, so sudo asks for your
 password every time and an agent cannot reuse a recent one.
 
 ## What it does not do yet
+
+* In local approval mode, Claude Code shows its own prompt and does not tell
+  hooks when you answer "no". Those escalations stay unanswered in the log;
+  `pending --all` lists them. Nothing is waiting on them.
+* In local approval mode, an answer is recorded from the events Claude Code
+  sends after a tool runs. Anything running as your user could send such an
+  event too, so those answers are marked as observed, not signed by you.
+  Only answers on the admin socket (or the Cloud) count for a held action.
 
 * The Cloud does not check signatures yet; machines will log in with their
   key next.
