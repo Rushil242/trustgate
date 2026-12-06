@@ -112,8 +112,11 @@ the last error.
   event too, so those answers are marked as observed, not signed by you.
   Only answers on the admin socket (or the Cloud) count for a held action.
 
-* The Cloud does not check signatures yet; machines will log in with their
-  key next.
+* The Cloud checks every signed line against the machine's key on record.
+  That key is bound the first time the machine syncs, unless the operator
+  registered it first (`trustgate-cloud set-machine-key`). Register it first:
+  otherwise someone holding a stolen API key who syncs before the real
+  machine could bind their own key, and the real machine would be refused.
 * The pack checks signatures only when given the public key
   (`trustgate verify-audit --pubkey`).
 * Root can still rewrite the not-yet-synced tail in `off` or `budget` mode.

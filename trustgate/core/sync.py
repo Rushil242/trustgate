@@ -123,6 +123,7 @@ def push(
     _resynced: bool = False,
     log_key: str = "",
     log_name: str = DEFAULT_LOG_NAME,
+    public_key: str = "",
 ) -> SyncResult:
     """Send every entry the cloud does not have yet. Never raises."""
     result = SyncResult()
@@ -154,9 +155,12 @@ def push(
 
     for start in range(0, len(pending), max(batch_size, 1)):
         batch = pending[start : start + batch_size]
-        status, body = transport(
-            "POST", endpoint, {"machine": machine, "entries": batch}, headers, timeout
-        )
+        payload = {"machine": machine, "entries": batch}
+        if public_key:
+            # The machine's own signing key, so the Cloud can check that every
+            # signed line really came from this machine.
+            payload["public_key"] = public_key
+        status, body = transport("POST", endpoint, payload, headers, timeout)
 
         if status == 200:
             cursor.seq = int(body.get("last_seq", batch[-1]["seq"]))
@@ -186,7 +190,7 @@ def push(
             cursor.save()
             again = push(
                 ledger, url, api_key, machine, batch_size, timeout, transport, _resynced=True,
-                log_key=log_key, log_name=log_name,
+                log_key=log_key, log_name=log_name, public_key=public_key,
             )
             again.sent += result.sent
             return again

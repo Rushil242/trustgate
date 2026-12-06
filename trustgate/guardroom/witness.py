@@ -83,6 +83,7 @@ class Syncer:
                     self.room.ledger, self.cloud.url, self.cloud.api_key, self.cloud.machine_id,
                     self.cloud.batch_size, self.cloud.timeout, self.transport,
                     log_key=self.cloud.log_key, log_name=self.cloud.log_name,
+                    public_key=getattr(self.room.ledger.signer, "public_b64", ""),
                 )
             self.last = res
             if res.ok and not res.witness_error:
