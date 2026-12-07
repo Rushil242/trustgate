@@ -64,12 +64,17 @@ class IndexedLedger(AuditLedger):
         self.seq_of: dict[str, int] = {}
         self.hash_of: dict[str, str] = {}
         """Request id -> seq of its decision, for the receipt rule."""
+        self.cards: dict[str, tuple[dict, str]] = {}
+        """Request id -> (effect card, its hash), for escalations that need a signed yes."""
         check = self.verify()
         self.chain_ok_at_start = bool(check.ok)
         if check.ok:
             for entry in self.read_all():
                 if entry.get("effect") == "escalate":
                     self.escalations.add(entry.get("request_id", ""))
+                    if entry.get("card"):
+                        self.cards[entry.get("request_id", "")] = (
+                            entry["card"], entry.get("card_digest", ""))
                 method = str((entry.get("approver") or {}).get("method", ""))
                 if entry.get("kind") == "resolution" and method.startswith(ADMIN_METHOD):
                     self._answers[entry.get("request_id", "")] = entry
@@ -80,6 +85,8 @@ class IndexedLedger(AuditLedger):
         self.hash_of[entry.request_id] = entry.entry_hash
         if dec.effect.value == "escalate":
             self.escalations.add(entry.request_id)
+            if entry.card:
+                self.cards[entry.request_id] = (entry.card, entry.card_digest)
         return entry
 
     def write_resolution(self, *args, counts_as_answer: bool = True, **kwargs):
@@ -103,6 +110,36 @@ class _RecordOnly:
 
     def __getattr__(self, name):
         return getattr(self._ledger, name)
+
+
+class _SignedAnswers:
+    """Answers for an escalation that needs a signed yes.
+
+    A denial passes through. An approval from the Cloud counts only if its
+    signatures check against this action's card and the policy's keys; one
+    that does not is not an answer, so the wait goes on and, unanswered,
+    expires into a refusal. Approvals on the admin socket were checked when
+    they were given.
+    """
+
+    def __init__(self, source, room) -> None:
+        self.source, self.room = source, room
+
+    def find_resolution(self, request_id: str):
+        answer = self.source.find_resolution(request_id)
+        if answer is None or answer.get("outcome") != "approved" or \
+                not answer.get("_from_cloud"):
+            return answer
+        yeses = list(answer.get("signed_yes") or [])
+        verdict = self.room.check_signed(request_id, yeses)
+        if not verdict.ok:
+            return None
+        made = self.room.signed_resolution(request_id, yeses, verdict,
+                                           "given in TrustGate Cloud while the agent waited")
+        return {**answer, **made}
+
+    def write_resolution(self, *args, **kwargs):
+        return self.source.write_resolution(*args, **kwargs)
 
 
 class GuardRoom:
@@ -281,6 +318,8 @@ class GuardRoom:
                 "rule": reasons[0].get("rule_id", "") if reasons else "",
                 "caller": caller,
                 "waiting_now": rid in self.waiting,
+                "card": entry.get("card"),
+                "card_digest": entry.get("card_digest", ""),
             })
         return {"ok": True, "pending": items}
 
@@ -310,17 +349,22 @@ class GuardRoom:
         req.principal.id = f"unix:{caller_uid}" if caller_uid is not None else "unix:unknown"
 
         record = replay.record_for(req, self.engine.c.source)
-        decision = self.engine.decide(
-            req, stamps={"protection_level": self.protection_level(caller_uid),
-                         "request_digest": replay.request_digest(record)}
-        )
+        base = {"protection_level": self.protection_level(caller_uid),
+                "request_digest": replay.request_digest(record)}
+        decision = self.engine.decide(req, stamps=lambda r, d: {**base, **self._card(r, d)})
         self._keep_request(req.request_id, record)
-        if decision.effect.value == "escalate" and self.cfg.approval.is_remote:
+        signed = decision.request_id in self.ledger.cards
+        if decision.effect.value == "escalate" and (self.cfg.approval.is_remote or signed):
+            # A signed-yes escalation is always held here, whatever the approval
+            # mode: Claude Code's own prompt cannot carry a signature, so it is
+            # never asked to decide one.
             source = self.ledger
             if self.cfg.cloud.enabled:
                 from trustgate.core.sync import CloudResolutions
 
                 source = CloudResolutions(self.cfg.cloud, self.ledger)
+            if signed:
+                source = _SignedAnswers(source, self)
             self.waiting.add(decision.request_id)
             try:
                 response = hook_mod._await_remote_decision(decision, self.cfg, source=source)
@@ -353,6 +397,8 @@ class GuardRoom:
             return {"ok": False, "error": "no escalation with that request id"}
         if self.ledger.find_resolution(request_id) is not None:
             return {"ok": False, "error": "this escalation has already been answered"}
+        if request_id in self.ledger.cards and outcome is Outcome.approved:
+            return self._resolve_signed(request_id, request, caller_uid)
         name = str(request.get("approver", "")).strip()
         if not name:
             return {"ok": False, "error": "an approval must name the person giving it"}
@@ -365,6 +411,85 @@ class GuardRoom:
             ),
             detail=str(request.get("note", "")),
             gated=True,
+        )
+        return {"ok": True, "entry": entry.model_dump(mode="json")}
+
+    # -- signed yes -----------------------------------------------------------
+
+    def _card(self, req, decision) -> dict:
+        """The effect card stamped on an escalation, when the policy lists approvers."""
+        import time
+
+        from trustgate.core import signed_yes
+        from trustgate.core.audit import action_digest
+        from trustgate.core.guards.secret import redact
+
+        if decision.effect.value != "escalate":
+            return {}
+        need = signed_yes.requirement(self.engine.c, decision.reasons)
+        if need is None:
+            return {}
+        approvers, n = need
+        card = signed_yes.build_card(
+            machine=getattr(self.ledger.signer, "key_id", "") or "unsigned",
+            request_id=req.request_id,
+            tool=req.action.tool,
+            summary=redact(req.action.raw or str(req.action.params)),
+            action_digest=action_digest(req),
+            rules=[r.rule_id for r in decision.reasons],
+            policy_digest=self.engine.c.digest,
+            created_ms=int(time.time() * 1000),
+            ttl_ms=int(self.cfg.approval.timeout * 1000),
+            approvers=approvers,
+            need=n,
+        )
+        return {"card": card, "card_digest": signed_yes.card_digest(card)}
+
+    def _approvers_for(self, policy_digest: str) -> dict:
+        from trustgate.core.constitution import Constitution
+
+        if policy_digest == self.engine.c.digest:
+            return self.engine.c.approvers
+        kept = self.state / "policies" / (policy_digest.removeprefix("sha256:") + ".yaml")
+        if not kept.is_file():
+            return {}
+        return Constitution.from_yaml(kept.read_text(encoding="utf-8")).approvers
+
+    def check_signed(self, request_id: str, yeses: list[dict]):
+        import time
+
+        from trustgate.core import signed_yes
+
+        card, digest = self.ledger.cards[request_id]
+        return signed_yes.check_approval(card, digest, yeses,
+                                         self._approvers_for(card.get("policy_digest", "")),
+                                         int(time.time() * 1000))
+
+    def signed_resolution(self, request_id: str, yeses: list[dict], verdict, via: str) -> dict:
+        """What gets written for an approval that passed every check."""
+        names = "+".join(s["name"] for s in verdict.signers)
+        keys = ", ".join(f"{s['name']} {s['type']} key {s['key_id']}" for s in verdict.signers)
+        return {
+            "approver": {"id": names, "method": f"signed yes ({keys}); {via}"},
+            "approval": {"card_digest": self.ledger.cards[request_id][1], "yes": yeses},
+        }
+
+    def _resolve_signed(self, request_id: str, request: dict, caller_uid) -> dict:
+        from trustgate.core.models import Approver, Outcome
+
+        yeses = request.get("signed_yes")
+        if not isinstance(yeses, list) or not yeses:
+            return {"ok": False, "error": "this action needs a signed yes: a name is not "
+                                          "enough (sign its card, then pass --signed-yes)"}
+        verdict = self.check_signed(request_id, yeses)
+        if not verdict.ok:
+            return {"ok": False, "error": "signed yes refused: " + "; ".join(verdict.problems)}
+        made = self.signed_resolution(request_id, yeses, verdict,
+                                      f"sent on the admin socket by unix:{caller_uid}")
+        entry = self.ledger.write_resolution(
+            request_id=request_id, outcome=Outcome.approved,
+            approver=Approver(**made["approver"]), detail=str(request.get("note", "")),
+            gated=True, approval=made["approval"],
         )
         return {"ok": True, "entry": entry.model_dump(mode="json")}
 

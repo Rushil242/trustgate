@@ -329,6 +329,7 @@ class CloudResolutions:
             },
             "detail": body.get("note", ""),
             "gated": True,
+            "signed_yes": list(body.get("signed_yes") or []),
             "_from_cloud": True,
         }
 

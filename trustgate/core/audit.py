@@ -231,6 +231,7 @@ class AuditLedger:
         correlation_id: str = "",
         detail: str = "",
         gated: bool = False,
+        approval: dict | None = None,
     ) -> ResolutionEntry:
         """Append the answer to an earlier escalation.
 
@@ -241,7 +242,7 @@ class AuditLedger:
         """
 
         def build(seq: int, prev_hash: str) -> dict:
-            return {
+            body = {
                 "seq": seq,
                 "kind": "resolution",
                 "request_id": request_id,
@@ -255,6 +256,9 @@ class AuditLedger:
                 "engine_version": ENGINE_VERSION,
                 "prev_hash": prev_hash,
             }
+            if approval is not None:
+                body["approval"] = approval
+            return body
 
         return ResolutionEntry.model_validate(self._append(build))
 

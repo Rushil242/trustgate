@@ -59,7 +59,9 @@ class Engine:
             SupplyChainGuard(constitution),
         ]
 
-    def decide(self, req: ActionRequest, stamps: dict | None = None) -> Decision:
+    def decide(self, req: ActionRequest, stamps=None) -> Decision:
+        """`stamps`: extra fields for the log entry, a dict or a function of
+        (request, decision) for fields that depend on the answer."""
         t0 = time.perf_counter()
 
         reasons: list[Reason] = []
@@ -162,7 +164,8 @@ class Engine:
         )
 
         if self.audit is not None:
-            self.audit.write(req, decision, policy_digest=self.c.digest, stamps=stamps)
+            self.audit.write(req, decision, policy_digest=self.c.digest,
+                             stamps=stamps(req, decision) if callable(stamps) else stamps)
 
         return decision
 

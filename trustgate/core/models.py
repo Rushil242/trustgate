@@ -287,6 +287,11 @@ class AuditEntry(BaseModel):
     engine_version: str = ""
 
     protection_level: int | None = None
+    request_digest: str = ""
+    """Hash of the full request kept for replay (guard room). See core/replay.py."""
+    card: dict[str, Any] | None = None
+    """Signed yes: the effect card a person signs to approve this escalation."""
+    card_digest: str = ""
     """0: the gate ran as the same OS user as the caller. 1: a separate user."""
 
 
@@ -359,6 +364,8 @@ class ResolutionEntry(BaseModel):
     engine_version: str = ""
 
     gated: bool = False
+    approval: dict[str, Any] | None = None
+    """Signed yes: the card hash and the signatures that approved it."""
     """Whether this answer actually held the action, or only judged it after.
 
     Two very different facts, and collapsing them would make the ledger lie in
