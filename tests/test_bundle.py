@@ -18,9 +18,12 @@ import pytest
 signing = pytest.importorskip("trustgate.core.signing")
 
 from tests.test_receipt_rule import _decide, _room  # noqa: E402
-from trustgate.core import bundle, sync  # noqa: E402
+from trustgate.core import (  # noqa: E402
+    bundle,
+    merkle,  # noqa: E402
+    sync,
+)
 from trustgate.core import checkpoint as cp  # noqa: E402
-from trustgate.core import merkle  # noqa: E402
 from trustgate.core import verify_bundle as vb  # noqa: E402
 from trustgate.core.audit import compute_hash, hashed_body  # noqa: E402
 from trustgate.core.cosign import Cosigner  # noqa: E402
