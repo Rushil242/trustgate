@@ -309,6 +309,11 @@ class Outcome(StrEnum):
     denied = "denied"
     expired = "expired"
     unknown = "unknown"
+    ran = "ran"
+    """The tool ran after an escalation, and nobody is named as having said yes.
+
+    What a host's "the tool ran" event proves. In an unattended run with a
+    permissive mode no person saw anything, so this is never an approval."""
 
 
 class Approver(BaseModel):

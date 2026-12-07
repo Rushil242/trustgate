@@ -96,6 +96,8 @@ LIMITS: tuple[str, ...] = (
     "file that was truncated at the end still verifies.",
     "Approvals marked 'recorded afterwards' were made by a reviewer after the "
     "action had already run. They are a judgment, not an authorisation.",
+    "Outcomes marked 'ran' are escalations where the tool ran and no person is named "
+    "as having approved it. The host only reported that the tool ran.",
     "Outcomes marked 'unknown' are escalations where the surface did not tell us "
     "clearly what the human decided. They are reported rather than assumed.",
     "In a pack made from one machine's own ledger, every name in it was written by "
@@ -543,6 +545,10 @@ def _reason_of(entry: dict) -> str:
 def _authority(resolution: dict | None) -> str:
     if not resolution:
         return "no answer recorded"
+    if resolution.get("outcome") == "ran":
+        return "ran; no person named as approving it"
+    if resolution.get("approval"):
+        return "held the action; signed yes (check 5 of verify-bundle re-checks it)"
     if resolution.get("machine_claim"):
         return f"machine's own record ({resolution['machine_claim']}), not checked by the Cloud"
     if resolution.get("gated_reported_by"):
@@ -826,7 +832,7 @@ def to_html(pack: EvidencePack) -> str:
         background:var(--sunk);color:var(--muted);white-space:nowrap}}
   .pill.approved,.pill.evidenced{{background:#e4f0e8;color:var(--ok)}}
   .pill.denied{{background:#fbe6e2;color:var(--bad)}}
-  .pill.open,.pill.partial,.pill.expired{{background:#f8eeda;color:var(--warn)}}
+  .pill.open,.pill.partial,.pill.expired,.pill.ran{{background:#f8eeda;color:var(--warn)}}
   .limits{{background:var(--sunk);padding:16px 20px;border-radius:4px}}
   .limits ul{{margin:0;padding-left:18px}} .limits li{{margin:6px 0;max-width:78ch}}
   .foot{{margin-top:40px;padding-top:14px;border-top:1px solid var(--rule);

@@ -290,11 +290,29 @@ def test_guardroom_cli_accepts_the_printed_orders(argv):
     assert args.prod and args.func is cli.cmd_guardroom
 
 
-def test_resolve_needs_an_approver_name():
-    from trustgate.api import cli
+def test_resolve_needs_an_approver_name(tmp_path):
+    # --approver is optional on the command line (a signed yes needs no typed
+    # name), so the guard room itself refuses an approval that names nobody.
+    from trustgate.core.config import Config
+    from trustgate.guardroom.daemon import GuardRoom
 
-    with pytest.raises(SystemExit):
-        cli.build_parser().parse_args(["guardroom", "resolve", "r1", "approved"])
+    cfg = Config()
+    cfg.witness.heartbeat_seconds = 0
+    gr = GuardRoom(tmp_path / "state", cfg)
+    policy = ("version: 1\nmetadata:\n  name: t\nprinciples:\n  - id: prod\n"
+              "    statement: Production changes need a person.\n"
+              "    enforcement: deterministic\n    effect: escalate\n    match:\n"
+              "      action_type: [shell]\n      any_pattern: [\"terraform\\\\s+destroy\"]\n")
+    assert gr.handle({"op": "policy-install", "policy_text": policy, "by": "t"},
+                     caller_uid=0, admin=True)["ok"]
+    gr.handle({"op": "decide", "payload": {"tool_name": "Bash",
+                                           "tool_input": {"command": "terraform destroy"}}},
+              caller_uid=501, admin=False)
+    rid = next(iter(gr.ledger.escalations))
+    reply = gr.handle({"op": "resolve", "request_id": rid, "outcome": "approved"},
+                      caller_uid=0, admin=True)
+    assert not reply["ok"] and "name" in reply["error"]
+    assert gr.ledger.find_resolution(rid) is None
 
 
 def test_pending_lists_held_actions_and_the_hook_names_the_id(room, tmp_path, capsys):

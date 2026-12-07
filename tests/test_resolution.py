@@ -126,9 +126,11 @@ class TestLedgerResolutions:
 
 
 class TestClassify:
-    def test_execution_proves_approval(self):
+    def test_execution_is_not_approval(self):
+        # The tool ran. In an unattended, permissive run nobody saw anything,
+        # so this must never be filed as a person's approval (plan 3.6).
         outcome, _ = resolution_hook.classify("PostToolUse", {})
-        assert outcome is Outcome.approved
+        assert outcome is Outcome.ran
 
     def test_permission_denied_is_a_denial(self):
         outcome, detail = resolution_hook.classify(
@@ -193,7 +195,7 @@ class TestResolutionHook:
         report = resolution_hook.record(_payload("PostToolUse"), ledger=ledger)
 
         assert report["recorded"] is True
-        assert report["outcome"] == "approved"
+        assert report["outcome"] == "ran"
         assert report["request_id"] == escalation.request_id
         assert ledger.open_escalations() == []
         assert ledger.verify().ok
@@ -254,7 +256,8 @@ class TestResolutionHook:
         resolution_hook.record(_payload("PostToolUse"), ledger=ledger)
 
         resolution = ledger.read_all()[-1]
-        assert "inferred" in resolution["approver"]["method"]
+        assert "ran the tool" in resolution["approver"]["method"]
+        assert resolution["approver"]["id"] == resolution_hook.NOBODY
 
 
 # --------------------------------------------------------------------------
@@ -337,10 +340,24 @@ class TestResolveEndpoint:
         )
         assert res.json()["gated"] is False
 
-    def test_an_observed_answer_did_hold_the_action(self, ledger):
+    def test_a_tool_that_ran_is_recorded_afterwards_not_as_holding(self, ledger):
         _escalate(ledger)
         resolution_hook.record(_payload("PostToolUse"), ledger=ledger)
+        assert ledger.read_all()[-1]["gated"] is False
+
+    def test_an_observed_refusal_did_hold_the_action(self, ledger):
+        _escalate(ledger)
+        resolution_hook.record(_payload("PermissionDenied", denial_reason="no"), ledger=ledger)
         assert ledger.read_all()[-1]["gated"] is True
+
+    def test_the_pack_does_not_show_a_ran_record_as_an_approval(self, ledger):
+        from trustgate.core import evidence
+
+        _escalate(ledger)
+        resolution_hook.record(_payload("PostToolUse"), ledger=ledger)
+        text = evidence.to_markdown(evidence.build(ledger))
+        assert "| ran |" in text and "no person named" in text
+        assert "| approved |" not in text
 
     def test_an_unsigned_decision_is_refused(self, api):
         client, ledger = api
