@@ -371,3 +371,15 @@ def test_policy_rejects_unknown_approvers_and_impossible_need(people):
     bad = text.replace(people["arjun"].public_b64, "c2hvcnQ=")
     with pytest.raises(Exception, match="32 bytes"):
         Constitution.from_yaml(bad)
+
+
+def test_the_same_person_signing_twice_is_listed_once(people):
+    card = sy.build_card(machine="m", request_id="r", tool="Bash", summary="dropdb x",
+                         action_digest="sha256:00", rules=["r"], policy_digest="sha256:11",
+                         created_ms=1000, ttl_ms=10_000, approvers=["arjun", "meera"], need=2)
+    d = sy.card_digest(card)
+    approvers = {n: {"type": "ed25519", "public_key": people[n].public_b64}
+                 for n in ("arjun", "meera")}
+    a = people["arjun"].approve(d, "arjun")
+    v = sy.check_approval(card, d, [a, a, people["meera"].approve(d, "meera")], approvers, 2000)
+    assert v.ok and [s["name"] for s in v.signers] == ["arjun", "meera"]
