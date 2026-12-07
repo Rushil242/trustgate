@@ -33,9 +33,16 @@ def request_digest(record: dict) -> str:
     return "sha256:" + hashlib.sha256(canonical(record)).hexdigest()
 
 
-def record_for(req) -> dict:
-    """What a replay needs: the whole request, exactly as the gate saw it."""
-    return req.model_dump(mode="json")
+def record_for(req, policy_source: str = "") -> dict:
+    """What a replay needs: the whole request, and the facts the gate read.
+
+    `facts.self_markers` is the one thing a deterministic guard reads from
+    the machine rather than from the request (see `self_markers`).
+    """
+    from trustgate.core.guards.action import self_markers
+
+    return {"request": req.model_dump(mode="json"),
+            "facts": {"self_markers": self_markers(policy_source)}}
 
 
 @dataclass
@@ -61,7 +68,8 @@ def replay(entry: dict, record: dict, policy_text: str) -> Replay:
     if request_digest(record) != entry.get("request_digest"):
         return Replay("bad_record", "the kept request does not match the entry's request_digest")
     try:
-        req = ActionRequest.model_validate(record)
+        req = ActionRequest.model_validate(record["request"])
+        markers = [str(m) for m in record["facts"]["self_markers"]]
     except Exception as exc:  # noqa: BLE001 - any parse failure is a bad record
         return Replay("bad_record", f"the kept request does not parse: {exc}")
     if action_digest(req) != entry.get("action_digest"):
@@ -72,8 +80,10 @@ def replay(entry: dict, record: dict, policy_text: str) -> Replay:
     c = Constitution.from_yaml(policy_text, source="bundle")
     if c.digest != entry.get("policy_digest"):
         return Replay("bad_record", "the policy file does not match the entry's policy_digest")
+    action_guard = ActionGuard(c)
+    action_guard.self_markers = markers
     engine = Engine(constitution=c, audit=None, judge=None,
-                    guards=[ContextGuard(c), ActionGuard(c), SecretGuard(c)])
+                    guards=[ContextGuard(c), action_guard, SecretGuard(c)])
     again = engine.decide(req)
     got = [r.model_dump() for r in again.reasons]
     if again.effect.value != entry.get("effect") or _rules(got) != _rules(entry.get("reasons")):

@@ -309,7 +309,7 @@ class GuardRoom:
             return {"ok": True, "response": hook_mod._fail_safe(f"bad tool call: {exc}")}
         req.principal.id = f"unix:{caller_uid}" if caller_uid is not None else "unix:unknown"
 
-        record = replay.record_for(req)
+        record = replay.record_for(req, self.engine.c.source)
         decision = self.engine.decide(
             req, stamps={"protection_level": self.protection_level(caller_uid),
                          "request_digest": replay.request_digest(record)}

@@ -186,7 +186,7 @@ def test_a_swapped_request_fails_replay(made, tmp_path):
     def swap(files):
         name = sorted(n for n in files if n.startswith("requests/"))[0]
         record = json.loads(files[name])
-        record["context"]["ingested_content"] = "nothing suspicious"
+        record["request"]["context"]["ingested_content"] = "nothing suspicious"
         files[name] = json.dumps(record).encode()
 
     report = vb.verify(rewrite(made["path"], swap, tmp_path / "b.tgz"), **made["keys"])
@@ -264,6 +264,24 @@ def test_cutting_lines_off_the_end_shows_as_a_silence(made, tmp_path):
     report = vb.verify(rewrite(made["path"], cut, tmp_path / "b.tgz"), **made["keys"])
     assert status(report)[7] == vb.NOT_PROVEN
     assert "up to the end of the bundle" in vb.to_text(report)
+
+
+def test_replay_uses_the_recorded_markers_not_the_verifiers(made, monkeypatch):
+    # A verifier on another machine, with its own TRUSTGATE_HOME, must get
+    # the same answers: the markers come from the record, not the environment.
+    monkeypatch.setenv("TRUSTGATE_HOME", "npm")
+    report = vb.verify(made["path"], **made["keys"])
+    assert status(report)[4] == vb.PASS, vb.to_text(report)
+
+
+def test_a_decision_on_the_gate_s_own_files_replays(tmp_path):
+    room, cloud = _room(tmp_path)
+    state = str(room.state)
+    assert _decide(room, f"touch {state}/policy.yaml")[0] != "allow"
+    out = tmp_path / "e.tgz"
+    bundle.make(room.ledger.path, out, state_dir=room.state)
+    report = vb.verify(out, log_keys={DEFAULT_LOG_NAME: cloud.key.public_b64})
+    assert status(report)[4] == vb.PASS, vb.to_text(report)
 
 
 def test_a_bundle_with_a_path_escape_is_refused(tmp_path):

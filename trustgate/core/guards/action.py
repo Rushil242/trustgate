@@ -144,6 +144,16 @@ SELF_APPROVING_COMMANDS: frozenset[str] = frozenset(
 )
 
 
+def self_markers(policy_source: str) -> list[str]:
+    """The names that mean "TrustGate's own files" on this machine.
+
+    They depend on the machine (the policy path, TRUSTGATE_HOME, the venv the
+    gate runs from), so the guard room records them as a fact with each
+    request, and a replay elsewhere uses the recorded list.
+    """
+    return _self_markers(policy_source)
+
+
 def _self_markers(policy_source: str) -> list[str]:
     markers = list(SELF_MARKERS)
     home = os.environ.get("TRUSTGATE_HOME")
@@ -156,7 +166,8 @@ def _self_markers(policy_source: str) -> list[str]:
     return [m.lower() for m in markers if m]
 
 
-def touches_trustgate(req: ActionRequest, policy_source: str = "") -> str:
+def touches_trustgate(req: ActionRequest, policy_source: str = "",
+                      markers: list[str] | None = None) -> str:
     """What part of TrustGate itself this action could change, or "".
 
     Built in, not policy: a gate whose own files are writable by the thing it
@@ -185,7 +196,7 @@ def touches_trustgate(req: ActionRequest, policy_source: str = "") -> str:
         if req.action.type is ActionType.file_write:
             text += "\n" + (req.action.raw or "")  # the hook puts the target path here
     text = text.lower()
-    for marker in _self_markers(policy_source):
+    for marker in markers if markers is not None else _self_markers(policy_source):
         if marker in text:
             return marker
 
@@ -293,6 +304,8 @@ def _match_detail(principle, req: ActionRequest) -> str:
 
 class ActionGuard(BaseGuard):
     name = "action"
+    self_markers: list[str] | None = None
+    """Set by a replay to the markers recorded when the decision was made."""
 
     def check(self, req: ActionRequest) -> GuardResult:
         reasons: list[Reason] = []
@@ -312,7 +325,7 @@ class ActionGuard(BaseGuard):
 
         verdict, reasons = self._apply_builtins(req, verdict, reasons)
 
-        hit = touches_trustgate(req, getattr(self.c, "source", ""))
+        hit = touches_trustgate(req, getattr(self.c, "source", ""), self.self_markers)
         if hit:
             reasons.append(
                 Reason(
