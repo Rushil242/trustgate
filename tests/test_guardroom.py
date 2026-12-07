@@ -198,7 +198,7 @@ def test_parallel_hook_processes_keep_one_chain(room, tmp_path):
         p.stdin.close()
     assert all(p.wait(timeout=60) == 0 for p in procs)
     result = AuditLedger(state / "audit.jsonl").verify()
-    assert result.ok and result.entries_checked == 25  # 24 decisions + start-up policy line
+    assert result.ok and result.entries_checked == 26  # 24 decisions + policy line + start beat
 
 
 def test_decision_through_the_socket_is_fast(room):

@@ -165,6 +165,8 @@ class WitnessConfig:
     budget_entries: int = 50
     budget_seconds: float = 60.0
     sync_interval: float = 5.0
+    heartbeat_seconds: float = 60.0
+    """The daemon writes a signed `alive` entry this often. 0 turns it off."""
 
     @property
     def active(self) -> bool:
@@ -235,6 +237,8 @@ class Config:
                     witness.get("budget_seconds", self.witness.budget_seconds))
                 self.witness.sync_interval = float(
                     witness.get("sync_interval", self.witness.sync_interval))
+                self.witness.heartbeat_seconds = float(
+                    witness.get("heartbeat_seconds", self.witness.heartbeat_seconds))
             except (TypeError, ValueError):
                 pass
 

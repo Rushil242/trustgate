@@ -280,6 +280,24 @@ class AuditLedger:
 
         return PolicyChangeEntry.model_validate(self._append(build))
 
+    def write_alive(self, every_s: int, policy_digest: str = "", note: str = ""):
+        """Record a heartbeat. See `AliveEntry`."""
+        from trustgate.core.models import AliveEntry
+
+        def build(seq: int, prev_hash: str) -> dict:
+            return {
+                "seq": seq,
+                "kind": "alive",
+                "ts": time.time(),
+                "every_s": int(every_s),
+                "note": note,
+                "policy_digest": policy_digest,
+                "engine_version": ENGINE_VERSION,
+                "prev_hash": prev_hash,
+            }
+
+        return AliveEntry.model_validate(self._append(build))
+
     def last_policy_digest(self) -> str:
         """The new_digest of the most recent policy_change entry, or ""."""
         for line in _lines_from_end(self.path) if self.path.is_file() else ():

@@ -406,3 +406,35 @@ class PolicyChangeEntry(BaseModel):
         if isinstance(data, dict) and data.get("ts") is None and data.get("ts_ms") is not None:
             data = {**data, "ts": int(data["ts_ms"]) / 1000}
         return data
+
+
+class AliveEntry(BaseModel):
+    """A heartbeat: "the gate was running at this time, under this policy".
+
+    The guard room writes one every `every_s` seconds. A reader that sees the
+    gaps between entries grow past that knows the gate was stopped, frozen or
+    cut off, even if nobody wrote anything to say so. `note` is "start" on the
+    first heartbeat after the daemon starts, so restarts are visible too.
+    """
+
+    seq: int
+    kind: str = "alive"
+    request_id: str = ""
+    every_s: int
+    note: str = ""
+    policy_digest: str = ""
+    engine_version: str = ""
+    ts: float = 0.0
+    ts_ms: int | None = None
+    v: int = 1
+    key_id: str = ""
+    sig: str = ""
+    prev_hash: str
+    entry_hash: str = ""
+
+    @model_validator(mode="before")
+    @classmethod
+    def _time_from_ms(cls, data):
+        if isinstance(data, dict) and data.get("ts") is None and data.get("ts_ms") is not None:
+            data = {**data, "ts": int(data["ts_ms"]) / 1000}
+        return data

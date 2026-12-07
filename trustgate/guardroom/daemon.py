@@ -123,6 +123,7 @@ class GuardRoom:
         self.cfg.audit_path = str(self.state / "audit.jsonl")
         self.ledger = IndexedLedger(self.cfg.audit_path, signer=self._signer())
         self._lock = threading.Lock()
+        self._stopping = threading.Event()
         self.engine = self._build_engine()
         self.waiting: set[str] = set()
         """Request ids a remote-mode decision is holding right now."""
@@ -176,6 +177,26 @@ class GuardRoom:
                 note="first start" if not last else
                 "policy file differs from the last recorded change; edited while stopped",
             )
+
+    # -- heartbeat ----------------------------------------------------------
+
+    def beat(self, note: str = "") -> None:
+        """Write one signed `alive` entry. Readers list the gaps between them."""
+        every = self.cfg.witness.heartbeat_seconds
+        if every > 0:
+            self.ledger.write_alive(max(1, round(every)), self.engine.c.digest, note)
+
+    def heartbeat_loop(self) -> None:
+        every = max(self.cfg.witness.heartbeat_seconds, 1.0)
+        while not self._stopping.wait(every):
+            try:
+                self.beat()
+            except Exception:  # noqa: BLE001 - a full disk must not kill the daemon
+                pass
+
+    def stop(self) -> None:
+        self._stopping.set()
+        self.syncer.stop()
 
     def protection_level(self, caller_uid: int | None) -> int:
         """1 when the caller is a different OS user than the daemon, else 0."""
@@ -382,8 +403,11 @@ class _Server(socketserver.ThreadingUnixStreamServer):
 
 def serve(state_dir: str | Path, run_dir: str | Path, config: Config | None = None,
           ready: threading.Event | None = None, transport=None) -> tuple[_Server, _Server]:
-    """Start both sockets (and the syncer, if a Cloud is set) in background threads."""
+    """Start both sockets, the heartbeat, and the syncer if a Cloud is set."""
     room = GuardRoom(state_dir, config, transport=transport)
+    room.beat("start")
+    if room.cfg.witness.heartbeat_seconds > 0:
+        threading.Thread(target=room.heartbeat_loop, daemon=True).start()
     if room.cfg.cloud.enabled:
         threading.Thread(target=room.syncer.run, daemon=True).start()
     run = Path(run_dir)

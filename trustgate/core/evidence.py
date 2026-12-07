@@ -143,6 +143,12 @@ class EvidencePack:
     protection: Counter = field(default_factory=Counter)
     """Decisions by protection level: 1 separate OS user, 0 same user, None unknown."""
 
+    heartbeats: int = 0
+    """`alive` entries in the period. Zero means no heartbeat was promised."""
+
+    silent: list[dict[str, Any]] = field(default_factory=list)
+    """Gaps longer than the promised heartbeat (see core/heartbeat.py)."""
+
     @property
     def policy_matches_report(self) -> bool:
         """True when every decision was made under the policy shown below."""
@@ -277,6 +283,8 @@ def build_from_entries(
             if current is None or (entry.get("gated") and not current.get("gated")):
                 resolutions[rid] = entry
 
+    _heartbeats(pack, entries, start, end)
+
     for entry in entries:
         kind = entry.get("kind", "decision")
         if kind == "policy_change" and _in_period(entry_time(entry), start, end):
@@ -309,6 +317,28 @@ def build_from_entries(
 
     _policy_warnings(pack)
     return pack
+
+
+def _heartbeats(pack: EvidencePack, entries: list[dict], start, end) -> None:
+    """Count heartbeats and list silent periods, per machine, inside the period."""
+    from trustgate.core.heartbeat import silent_periods
+
+    by_machine: dict[str, list[dict]] = {}
+    for entry in entries:
+        by_machine.setdefault(str(entry.get("machine", "")), []).append(entry)
+    for machine, own in by_machine.items():
+        pack.heartbeats += sum(1 for e in own if e.get("kind") == "alive"
+                               and _in_period(entry_time(e), start, end))
+        # With no end date the pack runs up to now: a gate silent right now is listed.
+        for gap in silent_periods(own, until=end if end is not None else pack.generated_at):
+            to = gap["to_ts"] if gap["to_ts"] is not None else (end or gap["from_ts"])
+            if (start is None or to >= start) and (end is None or gap["from_ts"] <= end):
+                pack.silent.append({**gap, "machine": machine})
+    if pack.silent:
+        pack.warnings.append(
+            f"The gate went quiet {len(pack.silent)} time(s) for longer than its heartbeat "
+            "allows. Actions in those windows may not have been gated. See Silent periods."
+        )
 
 
 CLOUD_METHOD_PREFIX = "cloud console"
@@ -448,6 +478,27 @@ def _protection_text(pack: EvidencePack) -> str:
     return "; ".join(parts) or "no decisions"
 
 
+def _heartbeat_text(pack: EvidencePack) -> str:
+    if not pack.heartbeats:
+        return "none recorded (silent periods cannot be shown)"
+    return f"{pack.heartbeats} heartbeats, {len(pack.silent)} silent period(s)"
+
+
+def _duration(seconds: float) -> str:
+    seconds = int(seconds)
+    if seconds < 120:
+        return f"{seconds} s"
+    if seconds < 7200:
+        return f"{seconds // 60} min"
+    return f"{seconds // 3600} h {seconds % 3600 // 60} min"
+
+
+def _came_back(gap: dict) -> str:
+    if gap.get("to_ts") is None:
+        return "no"
+    return "after a restart" if gap.get("restarted") else "yes"
+
+
 def _short(digest: str) -> str:
     return digest.removeprefix("sha256:")[:12] if digest else "not recorded"
 
@@ -532,6 +583,7 @@ def to_markdown(pack: EvidencePack) -> str:
     if pack.unclear:
         w(f"- **Answer could not be established: {len(pack.unclear)}**")
     w(f"- Gate isolation: {_protection_text(pack)}")
+    w(f"- Heartbeat: {_heartbeat_text(pack)}")
     w("")
 
     if pack.warnings:
@@ -566,6 +618,16 @@ def to_markdown(pack: EvidencePack) -> str:
             w(f"| {_when(entry_time(c))} | `{_short(c.get('old_digest', ''))}` | "
               f"`{_short(c.get('new_digest', ''))}` | {c.get('by', '')} | "
               f"{c.get('os_uid', '')} | {c.get('note', '')} |")
+        w("")
+
+    if pack.silent:
+        w("## Silent periods\n")
+        w("| Machine | From | To | Length | Came back |")
+        w("|---|---|---|---|---|")
+        for g in pack.silent:
+            w(f"| {g.get('machine') or 'this machine'} | {_when(g['from_ts'])} | "
+              f"{_when(g['to_ts']) if g['to_ts'] else 'still silent'} | "
+              f"{_duration(g['seconds'])} | {_came_back(g)} |")
         w("")
 
     if pack.blocked:
@@ -697,6 +759,21 @@ def to_html(pack: EvidencePack) -> str:
             e(str(c.get("note", ""))),
         ),
     )
+    silent = rows(
+        pack.silent,
+        lambda g: (
+            e(g.get("machine") or "this machine"),
+            _when(g["from_ts"]),
+            _when(g["to_ts"]) if g["to_ts"] else "still silent",
+            _duration(g["seconds"]),
+            _came_back(g),
+        ),
+    )
+    silent_block = (
+        "<h2>Silent periods</h2><table><thead><tr><th>Machine</th><th>From</th><th>To</th>"
+        f"<th>Length</th><th>Came back</th></tr></thead><tbody>{silent}</tbody></table>"
+        if pack.silent else ""
+    )
     question_rows = rows(
         questions(pack),
         lambda q: (e(q[0]), f'<span class="pill {q[1].split()[0]}">{e(q[1])}</span>', e(q[2])),
@@ -781,7 +858,10 @@ def to_html(pack: EvidencePack) -> str:
   Each entry carries the hash of the entry before it, so altering or reordering
   any past line breaks every line after it.
   <br>Gate isolation: {e(_protection_text(pack))}.
+  <br>Heartbeat: {e(_heartbeat_text(pack))}.
 </div>
+
+{silent_block}
 
 <h2>{e(pack.policy_heading)}</h2>
 <p class="sub">{e(pack.constitution_name)} &middot; policy file hash
@@ -852,6 +932,8 @@ def to_json(pack: EvidencePack) -> str:
             "warnings": pack.warnings,
             "policy_changes": pack.policy_changes,
             "protection_levels": {str(k): v for k, v in pack.protection.items()},
+            "heartbeats": pack.heartbeats,
+            "silent_periods": pack.silent,
             "decisions": pack.decisions,
             "effects": dict(pack.effects),
             "surfaces": dict(pack.surfaces),
