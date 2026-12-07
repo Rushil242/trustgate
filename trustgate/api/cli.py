@@ -681,6 +681,113 @@ def cmd_cosign(args: argparse.Namespace) -> int:
         time.sleep(max(args.watch, 1.0))
 
 
+def _day(value: str | None, end_of_day: bool) -> float | None:
+    from datetime import datetime
+
+    if not value:
+        return None
+    try:
+        day = datetime.strptime(value, "%Y-%m-%d").replace(tzinfo=UTC)
+    except ValueError:
+        print(f"error: dates look like 2026-09-01 (got {value!r})", file=sys.stderr)
+        raise SystemExit(EXIT_ERROR) from None
+    if end_of_day:
+        day = day.replace(hour=23, minute=59, second=59)
+    return day.timestamp()
+
+
+def cmd_bundle(args: argparse.Namespace) -> int:
+    """Pack the evidence a stranger needs into one file (see core/bundle.py).
+
+    With `--state` (or `--prod`), reads the guard room's own folder: the log,
+    the receipts, the kept policies and requests, and the machine key. That
+    folder is private to the daemon's user, so run this with sudo.
+    """
+    from trustgate.core import bundle, sync
+    from trustgate.core.config import Config
+
+    state = None
+    if args.prod or args.state:
+        state = Path(args.state) if args.state else prod_dirs()[0]
+    cfg_file = state / "config.toml" if state and (state / "config.toml").is_file() else None
+    cfg = Config.load(cfg_file)
+    ledger_path = Path(args.audit) if args.audit else (
+        state / "audit.jsonl" if state else Path(cfg.audit_path))
+    if not ledger_path.is_file():
+        print(f"error: no ledger at {ledger_path}", file=sys.stderr)
+        return EXIT_ERROR
+
+    keys: dict[str, str] = {}
+    signing_key = state / "machine.key" if state else None
+    if signing_key is not None and signing_key.is_file():
+        from trustgate.core.signing import Signer
+
+        signer = Signer.load_or_create(signing_key)
+        keys[signer.key_id] = signer.public_b64
+
+    cosigned: list[dict] = []
+    if not args.no_cloud and cfg.cloud.url:
+        api_key = cfg.cloud.api_key
+        if not api_key and state and (state / "cloud.key").is_file():
+            api_key = (state / "cloud.key").read_text(encoding="utf-8").strip()
+        if api_key:
+            cosigned, problem = bundle.fetch_cosigned(cfg.cloud.url, api_key, ledger_path,
+                                                      sync.urllib_transport)
+            if problem:
+                print(f"note: {problem}", file=sys.stderr)
+
+    res = bundle.make(
+        ledger_path, args.out, state_dir=state,
+        since=_day(args.since, False), until=_day(args.until, True),
+        public_keys=keys, log_name=cfg.cloud.log_name, log_key=cfg.cloud.log_key,
+        cosigned=cosigned,
+    )
+    print(f"wrote {res.path}: {res.entries} entries, {res.receipts} receipts, "
+          f"{res.policies} policies, {res.requests} requests kept for replay, "
+          f"{res.cosigned} co-signed checkpoints")
+    if res.requests_withheld:
+        print(f"note: {res.requests_withheld} requests held a secret and were left out",
+              file=sys.stderr)
+    for note in res.notes:
+        print(f"note: {note}", file=sys.stderr)
+    for key_id, public in keys.items():
+        print(f"machine key {key_id}: {public}")
+    if keys:
+        print("give the reader these keys another way (not inside the bundle)")
+    return EXIT_OK if res.entries else EXIT_ERROR
+
+
+def cmd_verify_bundle(args: argparse.Namespace) -> int:
+    """Check a bundle offline. Exit 0 if no check failed, 2 if one did."""
+    import base64
+
+    from trustgate.core import verify_bundle as vb
+    from trustgate.core.signing import key_id_for
+
+    def pairs(items, what):
+        out = {}
+        for item in items or []:
+            name, sep, key = item.partition("=")
+            if not sep or not name:
+                print(f"error: {what} must be NAME=KEY", file=sys.stderr)
+                raise SystemExit(EXIT_ERROR)
+            out[name] = key
+        return out
+
+    machine = {}
+    for key in args.machine_key or []:
+        machine[key_id_for(base64.b64decode(key))] = key
+    try:
+        report = vb.verify(args.bundle, machine_keys=machine,
+                           log_keys=pairs(args.log_key, "--log-key"),
+                           witnesses=pairs(args.witness, "--witness"))
+    except vb.BundleError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return EXIT_ERROR
+    print(vb.to_json(report) if args.json else vb.to_text(report), end="")
+    return EXIT_OK if report.ok else EXIT_DENIED
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="trustgate",
@@ -737,6 +844,27 @@ def build_parser() -> argparse.ArgumentParser:
     p_cosign.add_argument("--show-key", action="store_true",
                           help="print this witness's public key and exit")
     p_cosign.set_defaults(func=cmd_cosign)
+
+    p_bundle = sub.add_parser("bundle", help="pack the evidence for an offline check")
+    p_bundle.add_argument("-a", "--audit", help="path to the audit ledger JSONL")
+    p_bundle.add_argument("--state", help="guard room state folder")
+    p_bundle.add_argument("--prod", action="store_true", help="the installed guard room")
+    p_bundle.add_argument("--since", metavar="YYYY-MM-DD", help="start of the period")
+    p_bundle.add_argument("--until", metavar="YYYY-MM-DD", help="end of the period")
+    p_bundle.add_argument("--no-cloud", action="store_true",
+                          help="do not ask the Cloud for second-witness checkpoints")
+    p_bundle.add_argument("-o", "--out", default="evidence.tgz", help="file to write")
+    p_bundle.set_defaults(func=cmd_bundle)
+
+    p_vb = sub.add_parser("verify-bundle", help="check an evidence bundle offline")
+    p_vb.add_argument("bundle", help="the .tgz file")
+    p_vb.add_argument("--machine-key", action="append", help="machine public key; repeatable")
+    p_vb.add_argument("--log-key", action="append", metavar="NAME=KEY",
+                      help="the witness log's name and public key")
+    p_vb.add_argument("--witness", action="append", metavar="NAME=KEY",
+                      help="a second witness you trust; repeatable")
+    p_vb.add_argument("--json", action="store_true", help="print JSON")
+    p_vb.set_defaults(func=cmd_verify_bundle)
 
     p_pending = sub.add_parser(
         "pending", help="list escalations that no human has answered"

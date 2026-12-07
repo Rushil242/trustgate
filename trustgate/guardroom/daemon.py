@@ -32,6 +32,7 @@ from typing import Any
 
 from trustgate.adapters.coding import claude_code_hook as hook_mod
 from trustgate.adapters.coding import resolution_hook
+from trustgate.core import replay
 from trustgate.core.audit import AuditLedger
 from trustgate.core.config import Config
 from trustgate.core.constitution import Constitution
@@ -133,6 +134,7 @@ class GuardRoom:
             print("trustgated: WARNING: no signing key (install trustgate[guardroom]); "
                   "log entries will not be signed", file=sys.stderr)
         self._record_policy_at_start()
+        self._keep_policy(self.policy_path.read_text(encoding="utf-8"))  # as the engine reads it
         key_file = self.state / "cloud.key"
         if self.cfg.cloud.url and not self.cfg.cloud.api_key and key_file.is_file():
             self.cfg.cloud.api_key = key_file.read_text(encoding="utf-8").strip()
@@ -197,6 +199,38 @@ class GuardRoom:
     def stop(self) -> None:
         self._stopping.set()
         self.syncer.stop()
+
+    # -- what a stranger needs to replay a decision ---------------------------
+
+    MAX_KEPT_REQUEST = 256 * 1024
+
+    def _keep_policy(self, text: str | bytes) -> None:
+        """Keep every policy ever in force, by hash, so old decisions can be replayed."""
+        from trustgate.core.constitution import policy_digest
+
+        folder = self.state / "policies"
+        folder.mkdir(mode=0o700, exist_ok=True)
+        path = folder / (policy_digest(text).removeprefix("sha256:") + ".yaml")
+        if not path.exists():
+            data = text.encode("utf-8") if isinstance(text, str) else text
+            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            with os.fdopen(fd, "wb") as fh:
+                fh.write(data)
+
+    def _keep_request(self, request_id: str, record: dict) -> None:
+        """Keep the full request, privately. It may hold file contents or secrets."""
+        data = replay.canonical(record)
+        if len(data) > self.MAX_KEPT_REQUEST or "/" in request_id or not request_id:
+            return
+        folder = self.state / "requests"
+        folder.mkdir(mode=0o700, exist_ok=True)
+        try:
+            fd = os.open(folder / f"{request_id}.json", os.O_WRONLY | os.O_CREAT | os.O_EXCL,
+                         0o600)
+        except FileExistsError:
+            return
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(data)
 
     def protection_level(self, caller_uid: int | None) -> int:
         """1 when the caller is a different OS user than the daemon, else 0."""
@@ -275,9 +309,12 @@ class GuardRoom:
             return {"ok": True, "response": hook_mod._fail_safe(f"bad tool call: {exc}")}
         req.principal.id = f"unix:{caller_uid}" if caller_uid is not None else "unix:unknown"
 
+        record = replay.record_for(req)
         decision = self.engine.decide(
-            req, stamps={"protection_level": self.protection_level(caller_uid)}
+            req, stamps={"protection_level": self.protection_level(caller_uid),
+                         "request_digest": replay.request_digest(record)}
         )
+        self._keep_request(req.request_id, record)
         if decision.effect.value == "escalate" and self.cfg.approval.is_remote:
             source = self.ledger
             if self.cfg.cloud.enabled:
@@ -353,6 +390,7 @@ class GuardRoom:
                 fh.write(text)
             os.replace(tmp, self.policy_path)
             self.engine = self._build_engine()
+            self._keep_policy(text)
             entry = self.ledger.write_policy_change(
                 old, self.engine.c.digest, by=by, os_uid=caller_uid,
                 note=str(request.get("note", "")),
