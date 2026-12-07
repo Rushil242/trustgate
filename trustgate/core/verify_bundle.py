@@ -317,8 +317,6 @@ def _check_witness(entries, files, manifest, log_keys, witnesses) -> Check:
             continue
         if not tree.link(a, b, list(link.get("proof", []))):
             c.fail(f"the log at size {b.size} does not extend size {a.size} (forked)")
-    for fork in tree.forks:
-        c.fail(fork)
 
     groups = {tree.find(k) for k in used}
     if len(groups) > 1:
@@ -337,6 +335,9 @@ def _check_witness(entries, files, manifest, log_keys, witnesses) -> Check:
     c.summary = f"{witnessed} of {len(entries)} entries witnessed"
 
     _check_cosigned(c, tree, files, witnesses, groups)
+    # Last, so a fork seen in a co-signed checkpoint is reported too.
+    for fork in tree.forks:
+        c.fail(fork)
     return c
 
 

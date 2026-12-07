@@ -215,6 +215,29 @@ def test_a_forked_log_cannot_be_hidden_behind_the_second_witness(made, tmp_path)
 
     report = vb.verify(rewrite(made["path"], fork, tmp_path / "b.tgz"), **made["keys"])
     assert status(report)[3] == vb.FAIL
+    assert "two different trees of size" in vb.to_text(report)
+
+
+def test_a_cosigned_bigger_tree_that_does_not_extend_is_refused(made, tmp_path):
+    import base64
+
+    cloud = made["cloud"]
+
+    def fork(files):
+        # A larger tree, so no two trees share a size: only the consistency
+        # proof between the receipts' tree and the co-signed one can catch it.
+        leaves = [merkle.leaf_hash(b"other %d" % i) for i in range(len(cloud.leaves) + 3)]
+        body = cp.Checkpoint(f"{DEFAULT_LOG_NAME}/t_test", len(leaves),
+                             merkle.root(leaves)).body()
+        note = cp.sign_note(body, DEFAULT_LOG_NAME, cloud.key)
+        items = json.loads(files["cosigned.json"])
+        items[0]["note"] = cp.add_signature(note, "acme-witness", made["witness"].signer)
+        items[0]["proof"] = [base64.b64encode(bytes(32)).decode()] * 3
+        files["cosigned.json"] = json.dumps(items).encode()
+
+    report = vb.verify(rewrite(made["path"], fork, tmp_path / "b.tgz"), **made["keys"])
+    assert status(report)[3] == vb.FAIL
+    assert "does not extend" in vb.to_text(report)
 
 
 def test_a_cosignature_by_another_key_does_not_count(made):
