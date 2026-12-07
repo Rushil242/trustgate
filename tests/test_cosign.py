@@ -162,7 +162,6 @@ def test_run_once_posts_the_cosigned_note(log, witness):
 
 def test_sync_keeps_consistency_proofs_for_the_bundle(tmp_path):
     from tests.test_receipt_rule import FakeCloud
-
     from trustgate.core import sync
     from trustgate.core.audit import AuditLedger
     from trustgate.core.models import Action, ActionRequest, ActionType, Decision, Effect
