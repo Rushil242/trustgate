@@ -206,6 +206,10 @@ def receipts_path(ledger: AuditLedger) -> Path:
     return ledger.path.with_name(ledger.path.name + ".receipts.jsonl")
 
 
+def consistency_path(ledger: AuditLedger) -> Path:
+    return ledger.path.with_name(ledger.path.name + ".consistency.jsonl")
+
+
 def witness_state_path(ledger: AuditLedger) -> Path:
     return ledger.path.with_name(ledger.path.name + ".witness.json")
 
@@ -247,6 +251,12 @@ def take_receipts(ledger, body, batch, machine, url, headers, timeout, transport
                 raise ReceiptError(f"the Cloud gave no consistency proof (HTTP {status})")
             proof = list(reply.get("proof", []))
         verify_extends(old, new, proof)
+        if new.size > old.size:
+            # Kept so a bundle can show, offline, that every checkpoint this
+            # machine was given extends the one before it.
+            with consistency_path(ledger).open("a", encoding="utf-8") as fh:
+                fh.write(json.dumps({"old": previous, "new": verified.note, "proof": proof},
+                                    sort_keys=True) + "\n")
 
     with receipts_path(ledger).open("a", encoding="utf-8") as fh:
         for record in verified.receipts:

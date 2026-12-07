@@ -637,6 +637,50 @@ def _packaged_policy(name: str) -> Path:
     return Path(__file__).resolve().parents[1] / "policies" / name
 
 
+def cmd_cosign(args: argparse.Namespace) -> int:
+    """Run a second witness: co-sign the Cloud's checkpoint if it only grew.
+
+    Exits 2 on a fork (the Cloud offered a log that does not extend the one
+    this witness signed before). The two conflicting signed notes are kept in
+    the state folder; they are the evidence.
+    """
+    import time
+
+    from trustgate.core import sync
+    from trustgate.core.cosign import Cosigner, run_once
+    from trustgate.core.receipts import DEFAULT_LOG_NAME
+
+    state = Path(args.state or Path.home() / ".trustgate" / "witness").expanduser()
+    log_name = args.log_name or DEFAULT_LOG_NAME
+    if args.show_key:
+        if not args.log_key:
+            print("error: --log-key is required", file=sys.stderr)
+            return EXIT_ERROR
+        print(Cosigner(state, args.name, args.log_key, log_name).public_b64)
+        return EXIT_OK
+    api_key = os.environ.get("TRUSTGATE_CLOUD_KEY", "")
+    if not (args.url and args.log_key and api_key):
+        print("error: need --url, --log-key and TRUSTGATE_CLOUD_KEY (a reviewer key) in the "
+              "environment", file=sys.stderr)
+        return EXIT_ERROR
+    witness = Cosigner(state, args.name, args.log_key, log_name)
+    while True:
+        res = run_once(witness, args.url, api_key, sync.urllib_transport)
+        if res.fork:
+            print(f"FORK  {res.error}", file=sys.stderr)
+            print(f"      both signed checkpoints kept in {res.evidence}", file=sys.stderr)
+            return EXIT_DENIED
+        if res.error:
+            print(f"error: {res.error}", file=sys.stderr)
+            if not args.watch:
+                return EXIT_ERROR
+        elif not res.unchanged:
+            print(f"co-signed tree size {res.size}")
+        if not args.watch:
+            return EXIT_OK
+        time.sleep(max(args.watch, 1.0))
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="trustgate",
@@ -680,6 +724,19 @@ def build_parser() -> argparse.ArgumentParser:
     p_sync.add_argument("--watch", type=float, metavar="SECONDS",
                         help="keep running, syncing every N seconds")
     p_sync.set_defaults(func=cmd_sync)
+
+    p_cosign = sub.add_parser(
+        "cosign", help="second witness: co-sign the Cloud's checkpoint if it only grew")
+    p_cosign.add_argument("--url", help="TrustGate Cloud URL")
+    p_cosign.add_argument("--name", required=True, help="this witness's key name, no spaces")
+    p_cosign.add_argument("--log-key", help="the Cloud's log key (GET /v1/log/key)")
+    p_cosign.add_argument("--log-name", help="the Cloud's log name")
+    p_cosign.add_argument("--state", help="folder for this witness's key and memory")
+    p_cosign.add_argument("--watch", type=float, metavar="SECONDS",
+                          help="keep running, checking every N seconds")
+    p_cosign.add_argument("--show-key", action="store_true",
+                          help="print this witness's public key and exit")
+    p_cosign.set_defaults(func=cmd_cosign)
 
     p_pending = sub.add_parser(
         "pending", help="list escalations that no human has answered"
