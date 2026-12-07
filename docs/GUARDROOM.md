@@ -102,15 +102,117 @@ the daemon's user), not in the LaunchDaemon file, which every user can read.
 `trustgate-admin guardroom status --prod` shows the mode, the backlog and
 the last error.
 
+### Heartbeats
+
+The daemon writes a signed `alive` line every `heartbeat_seconds` (default
+60, set under `[witness]`). The evidence pack and the verifier list every gap
+longer than twice that as a silent period: a time the gate may have been off.
+The Cloud also shows, by its own clock, when a machine went quiet.
+
+### A second witness
+
+One Cloud log could show different histories to different readers. Anyone can
+run a second witness that co-signs a checkpoint only if it extends the last
+one it signed:
+
+```bash
+TRUSTGATE_CLOUD_KEY=tgk_... trustgate cosign --url https://your-cloud \
+  --name audit-firm --log-key BASE64_LOG_KEY --watch 60
+```
+
+A fork is refused, saved as evidence, and the command exits 2.
+
+## Signed yes: an approval that cannot be faked
+
+A typed name proves nothing: anything that can reach the form can type it. For
+the actions that matter, list the people who may approve, with their keys, in
+the policy. Then the gate holds the action until a valid signature arrives.
+
+```yaml
+approvers:
+  priya:                       # a passkey (Touch ID, phone, security key)
+    type: webauthn
+    public_key: "BASE64 SPKI"  # printed by the Cloud's /review/enroll page
+    rp_id: cloud.example.com
+    origins: ["https://cloud.example.com"]
+  arjun:                       # a key file, for people without a passkey
+    type: ed25519
+    public_key: "BASE64"       # printed by `trustgate approver-key`
+principles:
+  - id: drop-database
+    statement: Dropping a database needs two people.
+    enforcement: deterministic
+    effect: escalate
+    approvers: [arjun, priya]  # optional: narrows who may approve this rule
+    need: 2                    # optional: how many different people
+    match: {action_type: [shell], any_pattern: ["dropdb\\b"]}
+```
+
+How it works:
+
+1. The gate builds an **effect card** from facts only: machine, request id,
+   tool, the action text, its hash, the rules, the policy hash, who may
+   approve, how many are needed, and an expiry. The card's hash is the
+   challenge.
+2. The person reads the card and signs that hash, on their own device.
+3. The gate checks: a key listed in the policy, the right card, not expired,
+   different people, enough of them. Only then does the action run. Anything
+   else is no answer, and an unanswered action expires into a refusal.
+
+With TrustGate Cloud, the reviewer opens `/review`, sees the card and approves
+with their passkey. The Cloud stores the signature; the gate checks it again.
+The Cloud is never trusted to decide.
+
+Without the Cloud, with a key file:
+
+```bash
+trustgate approver-key --key ~/approver.key --name arjun     # once, on arjun's own device
+trustgate-admin guardroom card --prod REQUEST_ID > card.json
+trustgate sign-card card.json --key ~/approver.key --name arjun -o yes.json
+sudo trustgate-admin guardroom resolve --prod REQUEST_ID approved --signed-yes yes.json
+```
+
+Keep the key file off the machine the agent runs on. A key the agent's user
+can read lets the agent approve itself.
+
+A denial never needs a signature. Rules with no approvers keep working as
+before: a person on the admin socket names themselves.
+
+## Evidence bundle and offline check
+
+A bundle is one file an auditor can check with no access to your systems:
+
+```bash
+sudo trustgate-admin bundle --prod --since 2026-12-01 -o evidence.tgz
+trustgate verify-bundle evidence.tgz --machine-key BASE64 \
+  --log-key trustgate.cloud/log=BASE64 --witness audit-firm=BASE64
+```
+
+The verifier prints seven checks, each PASS, FAIL or NOT PROVEN:
+
+| # | Check |
+|---|---|
+| 1 | every line is signed by the machine key |
+| 2 | the hash chain is unbroken, and the files match the manifest |
+| 3 | every line has a witness receipt, and the receipts agree (no fork) |
+| 4 | replaying each decision with the kept policy gives the same verdict |
+| 5 | every approval that needed a signed yes carries valid signatures; it names the key |
+| 6 | key desk effects (not built yet: always NOT PROVEN) |
+| 7 | the heartbeat has no silent periods |
+
+Keys passed on the command line are trusted. Keys read from the bundle itself
+are reported with a warning, because whoever made the bundle chose them.
+
 ## What it does not do yet
 
 * In local approval mode, Claude Code shows its own prompt and does not tell
   hooks when you answer "no". Those escalations stay unanswered in the log;
   `pending --all` lists them. Nothing is waiting on them.
-* In local approval mode, an answer is recorded from the events Claude Code
-  sends after a tool runs. Anything running as your user could send such an
-  event too, so those answers are marked as observed, not signed by you.
-  Only answers on the admin socket (or the Cloud) count for a held action.
+* In local approval mode, Claude Code's "the tool ran" event is recorded as
+  `ran`, with no person named. It never counts as an approval: in an
+  unattended run nobody saw anything. Anything running as your user could send
+  such an event too. Only answers on the admin socket (or the Cloud) count for
+  a held action, and a signed yes where the policy asks for one.
 
 * The Cloud checks every signed line against the machine's key on record.
   That key is bound the first time the machine syncs, unless the operator

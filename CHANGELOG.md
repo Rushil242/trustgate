@@ -7,6 +7,30 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ## [Unreleased]
 
+### Added (witness, bundle, signed yes)
+
+- **Witness receipts.** The guard room ships its log to the Cloud's Merkle log
+  and checks a signed receipt for each entry. `[witness] mode = "required"`
+  makes every allowed action wait for its receipt: no receipt, no action.
+- **Heartbeats.** A signed `alive` line every minute. The pack, the verifier
+  and the Cloud list silent periods, when the gate may have been off.
+- **Second witness** (`trustgate cosign`): co-signs a checkpoint only if it
+  extends the last one it signed, and refuses a fork.
+- **Evidence bundle and offline verifier** (`trustgate bundle`,
+  `trustgate verify-bundle`): seven checks, each PASS, FAIL or NOT PROVEN,
+  including replaying every decision with the policy it was made under.
+- **Signed yes.** Policies can list approvers with passkey or ed25519 keys,
+  per rule, with a two-person rule (`need: 2`). The gate holds the action
+  until signatures over its effect card arrive and check out. New commands:
+  `guardroom card`, `sign-card`, `approver-key`, `guardroom resolve --signed-yes`.
+
+### Changed
+
+- **A tool that ran is no longer an approval.** Claude Code's PostToolUse
+  event after an escalation is recorded as outcome `ran`, with no person
+  named and `gated: false`. Before, it was recorded as `approved` by the OS
+  user, even in unattended runs where nobody saw anything.
+
 ### Added (guard room)
 
 - **`trustgated`, the guard room** (`trustgate guardroom serve`): the gate as its
