@@ -413,7 +413,9 @@ def cmd_guardroom(args: argparse.Namespace) -> int:
         return _install_thin_hook(args, run)
 
     admin_ops = ("resolve", "policy-install")
-    sock = run / ("admin.sock" if args.action in admin_ops else "agent.sock")
+    # With sudo, `card` reads every held action; as a user, only your own agent's.
+    admin = args.action in admin_ops or (args.action == "card" and os.geteuid() == 0)
+    sock = run / ("admin.sock" if admin else "agent.sock")
     message = {"op": "status"}
     if args.action == "pending":
         message = {"op": "pending", "all": args.all}
@@ -426,12 +428,28 @@ def cmd_guardroom(args: argparse.Namespace) -> int:
                    "note": args.note or ""}
     if args.action == "resolve":
         message = {"op": "resolve", "request_id": args.request_id, "outcome": args.outcome,
-                   "approver": args.approver, "note": args.note or ""}
+                   "approver": args.approver or "", "note": args.note or ""}
+        yeses: list = []
+        for path in args.signed_yes or []:
+            data = json.loads(Path(path).read_text(encoding="utf-8"))
+            yeses += data if isinstance(data, list) else [data]
+        if yeses:
+            message["signed_yes"] = yeses
+    if args.action == "card":
+        message = {"op": "pending", "all": True}
     try:
         reply = daemon.request(sock, message)
     except OSError as exc:
         print(f"cannot reach the guard room at {sock}: {exc}", file=sys.stderr)
         return EXIT_ERROR
+    if args.action == "card" and reply.get("ok"):
+        item = next((i for i in reply.get("pending", []) if i["request_id"] == args.request_id),
+                    None)
+        if item is None or not item.get("card"):
+            print("no open escalation with a card under that id", file=sys.stderr)
+            return EXIT_ERROR
+        print(json.dumps({"card": item["card"], "card_digest": item["card_digest"]}, indent=2))
+        return EXIT_OK
     if args.action == "pending" and reply.get("ok"):
         items = reply.get("pending", [])
         if not items:
@@ -444,7 +462,14 @@ def cmd_guardroom(args: argparse.Namespace) -> int:
             flag = "WAITING " if item.get("waiting_now") else "        "
             print(f"{flag}{item['request_id']}  {item['rule']:<28} {item['caller']:<10} "
                   f"{item['action'][:120]}")
-        if items:
+        if any(i.get("card") for i in items):
+            print("\nthese need a signed yes: save the card, sign it on the approver's own "
+                  "device, then send the signature:\n"
+                  "  trustgate-admin guardroom card --prod REQUEST_ID > card.json\n"
+                  "  trustgate sign-card card.json --key YOUR_KEY --name YOUR_NAME -o yes.json\n"
+                  "  sudo trustgate-admin guardroom resolve --prod REQUEST_ID approved "
+                  "--signed-yes yes.json")
+        elif items:
             print("\napprove or deny with:\n  sudo trustgate-admin guardroom resolve --prod "
                   "REQUEST_ID approved|denied --approver \"Your Name\"")
         return EXIT_OK
@@ -788,6 +813,57 @@ def cmd_verify_bundle(args: argparse.Namespace) -> int:
     return EXIT_OK if report.ok else EXIT_DENIED
 
 
+def cmd_approver_key(args: argparse.Namespace) -> int:
+    """Make (or show) an approver's ed25519 key, and print the policy lines for it.
+
+    For a reviewer without a passkey. Run it on the reviewer's own device: a
+    key the agent's OS user can read lets the agent approve itself.
+    """
+    from trustgate.core.signing import Signer
+
+    signer = Signer.load_or_create(Path(args.key).expanduser())
+    print(f"# add under `approvers:` in the policy\n{args.name}:\n  type: ed25519\n"
+          f"  public_key: \"{signer.public_b64}\"")
+    return EXIT_OK
+
+
+def cmd_sign_card(args: argparse.Namespace) -> int:
+    """Show an effect card to a person and, if they say yes, sign it."""
+    from trustgate.core import signed_yes as sy
+    from trustgate.core.signing import Signer
+
+    data = json.loads(Path(args.card).read_text(encoding="utf-8"))
+    card, digest = data.get("card") or {}, str(data.get("card_digest", ""))
+    if sy.card_digest(card) != digest:
+        print("error: this card does not match its hash; do not sign it", file=sys.stderr)
+        return EXIT_DENIED
+    import time
+
+    left = (int(card.get("expires_ms", 0)) - int(time.time() * 1000)) // 1000
+    print("You are approving exactly this action:\n")
+    for label, key in (("machine", "machine"), ("tool", "tool"), ("action", "action"),
+                       ("rules", "rules"), ("action hash", "action_digest"),
+                       ("policy", "policy_digest"), ("request", "request_id")):
+        print(f"  {label:<12} {card.get(key)}")
+    print(f"  {'expires':<12} in {left} s" if left > 0 else "  expires      ALREADY EXPIRED")
+    print(f"  {'needs':<12} {card.get('need')} of {', '.join(card.get('approvers') or [])}\n")
+    if args.name not in (card.get("approvers") or []):
+        print(f"error: {args.name} may not approve this card", file=sys.stderr)
+        return EXIT_DENIED
+    if not args.yes and input("Sign it? [y/N] ").strip().lower() not in ("y", "yes"):
+        print("not signed")
+        return EXIT_DENIED
+    signer = Signer.load_or_create(Path(args.key).expanduser())
+    yes = sy.sign_ed25519(digest, args.name, signer._key)
+    text = json.dumps(yes, indent=2)
+    if args.out:
+        Path(args.out).write_text(text + "\n", encoding="utf-8")
+        print(f"signed yes written to {args.out}")
+    else:
+        print(text)
+    return EXIT_OK
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="trustgate",
@@ -844,6 +920,19 @@ def build_parser() -> argparse.ArgumentParser:
     p_cosign.add_argument("--show-key", action="store_true",
                           help="print this witness's public key and exit")
     p_cosign.set_defaults(func=cmd_cosign)
+
+    p_ak = sub.add_parser("approver-key", help="make an approver's ed25519 key (no passkey)")
+    p_ak.add_argument("--key", required=True, help="key file, kept on the approver's device")
+    p_ak.add_argument("--name", required=True, help="the approver's name in the policy")
+    p_ak.set_defaults(func=cmd_approver_key)
+
+    p_sc = sub.add_parser("sign-card", help="read an effect card and sign it: a signed yes")
+    p_sc.add_argument("card", help="card JSON from `guardroom card`")
+    p_sc.add_argument("--key", required=True, help="your approver key file")
+    p_sc.add_argument("--name", required=True, help="your name in the policy")
+    p_sc.add_argument("-o", "--out", help="write the signed yes here")
+    p_sc.add_argument("-y", "--yes", action="store_true", help="do not ask")
+    p_sc.set_defaults(func=cmd_sign_card)
 
     p_bundle = sub.add_parser("bundle", help="pack the evidence for an offline check")
     p_bundle.add_argument("-a", "--audit", help="path to the audit ledger JSONL")
@@ -921,7 +1010,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_res = gr_cmd("resolve", "approve or deny a held action (admin socket)")
     p_res.add_argument("request_id", help="the escalation's request id")
     p_res.add_argument("outcome", choices=["approved", "denied"])
-    p_res.add_argument("--approver", required=True, help="your name")
+    p_res.add_argument("--approver", help="your name (enough only where no signed yes "
+                       "is needed, and for a denial)")
+    p_res.add_argument("--signed-yes", action="append", metavar="FILE",
+                       help="a signed yes from `trustgate sign-card`; repeatable")
+    p_card = gr_cmd("card", "print the effect card of a held action, to sign it")
+    p_card.add_argument("request_id", help="the escalation's request id")
     p_res.add_argument("--note", help="a note kept in the log")
     p_pol = gr_cmd("policy-install", "replace the policy (admin socket)")
     p_pol.add_argument("--policy", required=True, help="the new policy file")

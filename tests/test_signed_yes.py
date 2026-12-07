@@ -383,3 +383,119 @@ def test_the_same_person_signing_twice_is_listed_once(people):
     a = people["arjun"].approve(d, "arjun")
     v = sy.check_approval(card, d, [a, a, people["meera"].approve(d, "meera")], approvers, 2000)
     assert v.ok and [s["name"] for s in v.signers] == ["arjun", "meera"]
+
+
+# -- verifier check 5 --------------------------------------------------------------------
+
+
+def _bundle(room, tmp_path, name="e.tgz"):
+    from trustgate.core import bundle
+
+    out = tmp_path / name
+    signer = room.ledger.signer
+    bundle.make(room.ledger.path, out, state_dir=room.state,
+                public_keys={signer.key_id: signer.public_b64})
+    return out, {signer.key_id: signer.public_b64}
+
+
+def test_the_verifier_checks_each_signed_yes_and_names_the_key(tmp_path, people):
+    from trustgate.core import verify_bundle as vb
+
+    room = room_with(tmp_path, people)
+    t, out, item = decide_async(room, "terraform destroy")
+    assert resolve(room, item, [people["priya"].approve(item["card_digest"], "priya")])["ok"]
+    t.join(10)
+    path, keys = _bundle(room, tmp_path)
+    report = vb.verify(path, machine_keys=keys)
+    five = next(c for c in report.checks if c.number == 5)
+    assert five.status == vb.PASS, vb.to_text(report)
+    assert report.approvals[0]["approver"] == "priya"
+    assert report.approvals[0]["key_id"] == sy.key_id(people["priya"].public_b64)
+    assert "Approvals, each with the key that signed it" in vb.to_text(report)
+
+
+# -- the command line, end to end over real sockets ---------------------------------------
+
+
+def test_cli_card_sign_and_resolve_over_sockets(tmp_path, people, capsys):
+    import shutil
+    import tempfile
+    from pathlib import Path
+
+    from trustgate.api.cli import main
+    from trustgate.guardroom import daemon
+
+    run = Path(tempfile.mkdtemp(prefix="tg-", dir="/tmp"))
+    state = tmp_path / "state"
+    cfg = Config()
+    cfg.approval.timeout, cfg.approval.poll_interval = 10, 0.05
+    cfg.witness.heartbeat_seconds = 0
+    servers = daemon.serve(state, run, cfg)
+    try:
+        signing_file = tmp_path / "arjun-approver"
+        assert main(["approver-key", "--key", str(signing_file), "--name", "arjun"]) == 0
+        snippet = capsys.readouterr().out
+        arjun_pub = snippet.split('public_key: "')[1].split('"')[0]
+        text = policy_text(people).replace(people["arjun"].public_b64, arjun_pub)
+        (tmp_path / "p.yaml").write_text(text)
+        gr = ["--state", str(state), "--run", str(run)]
+        assert main(["guardroom", "policy-install", *gr, "--policy", str(tmp_path / "p.yaml"),
+                     "--by", "test"]) == 0
+        capsys.readouterr()
+        room = servers[0].room
+        t, out, item = decide_async(room, "terraform destroy")
+        assert main(["guardroom", "card", *gr, item["request_id"]]) == 0
+        (tmp_path / "card.json").write_text(capsys.readouterr().out)
+        assert main(["sign-card", str(tmp_path / "card.json"), "--key", str(signing_file),
+                     "--name", "arjun", "-y", "-o", str(tmp_path / "yes.json")]) == 0
+        assert "terraform destroy" in capsys.readouterr().out
+        assert main(["guardroom", "resolve", *gr, item["request_id"], "approved",
+                     "--approver", "arjun"]) == 2  # a name alone is refused
+        assert main(["guardroom", "resolve", *gr, item["request_id"], "approved",
+                     "--signed-yes", str(tmp_path / "yes.json")]) == 0
+        t.join(10)
+        assert out["permission"] == "allow"
+        # Someone not on the card cannot sign it.
+        assert main(["sign-card", str(tmp_path / "card.json"), "--key", str(signing_file),
+                     "--name", "nobody", "-y"]) == 2
+    finally:
+        for server in servers:
+            server.shutdown()
+            server.server_close()
+        shutil.rmtree(run, ignore_errors=True)
+
+
+def test_a_forged_approval_line_fails_check_five(tmp_path, people):
+    """exp3-1 / exp3-5: someone with the machine key writes "approved by priya"."""
+    from trustgate.core import verify_bundle as vb
+    from trustgate.core.models import Approver, Outcome
+
+    room = room_with(tmp_path, people, timeout=0.5)
+    t, out, item = decide_async(room, "terraform destroy")
+    t.join(10)  # expired: nobody signed
+    # The operator (root) has the machine key and appends a signed line.
+    room.ledger.write_resolution(request_id=item["request_id"], outcome=Outcome.approved,
+                                 approver=Approver(id="priya", method="console"), gated=True)
+    path, keys = _bundle(room, tmp_path)
+    report = vb.verify(path, machine_keys=keys)
+    assert next(c for c in report.checks if c.number == 5).status == vb.FAIL
+
+
+def test_an_approval_carrying_another_card_s_signature_fails(tmp_path, people):
+    from trustgate.core import verify_bundle as vb
+    from trustgate.core.models import Approver, Outcome
+
+    room = room_with(tmp_path, people, timeout=0.5)
+    t1, _, first = decide_async(room, "terraform destroy -target=a")
+    good = people["priya"].approve(first["card_digest"], "priya")
+    assert resolve(room, first, [good])["ok"]
+    t1.join(10)
+    t2, _, second = decide_async(room, "terraform destroy -target=prod")
+    t2.join(10)
+    room.ledger.write_resolution(
+        request_id=second["request_id"], outcome=Outcome.approved,
+        approver=Approver(id="priya", method="copied"), gated=True,
+        approval={"card_digest": first["card_digest"], "yes": [good]})
+    report = vb.verify(_bundle(room, tmp_path)[0], machine_keys=_bundle(room, tmp_path, "f")[1])
+    five = next(c for c in report.checks if c.number == 5)
+    assert five.status == vb.FAIL and "another card" in vb.to_text(report)
