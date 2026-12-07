@@ -30,7 +30,7 @@ signing = pytest.importorskip("trustgate.core.signing")
 class Clock:
     """A clock the test moves by hand, patched into the ledger."""
 
-    def __init__(self, start: float = 1_800_000_000.0) -> None:
+    def __init__(self, start: float = 1_700_000_000.0) -> None:
         self.now = start
 
     def __call__(self) -> float:
@@ -117,7 +117,7 @@ def test_the_pack_lists_silent_periods_and_warns(tmp_path, clock):
     clock.now += 3 * 3600
     ledger.write_alive(60, note="start")
     decide(ledger, clock, "rm -rf build")
-    pack = evidence.build(ledger)
+    pack = evidence.build(ledger, end=clock.now)
     assert pack.heartbeats == 2 and len(pack.silent) == 1
     assert any("went quiet" in w for w in pack.warnings)
     md = evidence.to_markdown(pack)
