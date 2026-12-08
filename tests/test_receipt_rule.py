@@ -30,6 +30,7 @@ class FakeCloud:
         self.leaves: list[bytes] = []
         self.held: dict[int, str] = {}  # seq -> entry_hash, one machine
         self.down = False
+        self.withhold = False  # accept new lines but give no receipts for them
 
     def note(self):
         body = cp.Checkpoint(f"{NAME}/t_test", len(self.leaves), merkle.root(self.leaves)).body()
@@ -66,8 +67,9 @@ class FakeCloud:
         last = max(self.held)
         return 200, {"accepted": len(new), "last_seq": last, "last_hash": self.held[last],
                      "checkpoint": self.note(),
-                     "receipts": [{"seq": s, "index": i, "proof": b64(tree.inclusion_proof(i))}
-                                  for s, i in new]}
+                     "receipts": [] if self.withhold else [
+                         {"seq": s, "index": i, "proof": b64(tree.inclusion_proof(i))}
+                         for s, i in new]}
 
 
 def _room(tmp_path, mode="required", cloud=None, log_key=True, **witness):
@@ -251,7 +253,7 @@ def test_the_pack_shows_an_action_refused_for_lack_of_a_receipt_as_stopped(tmp_p
     assert "receipt-rule" in evidence.to_markdown(pack)
 
 
-def _approve_while_held(room, command, *, cloud_down_after_hold=None):
+def _approve_while_held(room, command, *, cloud_down_after_hold=None, withhold_after_hold=None):
     import threading
 
     out = {}
@@ -269,6 +271,9 @@ def _approve_while_held(room, command, *, cloud_down_after_hold=None):
         raise AssertionError("never held")
     if cloud_down_after_hold is not None:
         cloud_down_after_hold.down = True
+    if withhold_after_hold is not None:
+        room.syncer.push_now()  # the question itself is witnessed
+        withhold_after_hold.withhold = True
     reply = room.handle({"op": "resolve", "request_id": pending[-1]["request_id"],
                          "outcome": "approved", "approver": "Priya"}, caller_uid=0, admin=True)
     assert reply["ok"], reply
@@ -309,3 +314,10 @@ def test_the_pack_shows_the_witness_stopped_an_approved_action(tmp_path):
     row = next(e for e in pack.escalations if "terraform" in e["action_redacted"])
     assert row["resolution"]["outcome"] == "denied"
     assert row["resolution"]["approver"]["id"] == "trustgate-witness"
+
+
+def test_a_receipt_for_the_question_is_not_a_receipt_for_its_approval(tmp_path):
+    room, cloud = _held_room(tmp_path)
+    (permission, reason), entry = _approve_while_held(room, "terraform destroy",
+                                                      withhold_after_hold=cloud)
+    assert permission == "deny" and "did not return a receipt" in reason
