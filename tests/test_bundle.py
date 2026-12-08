@@ -104,7 +104,7 @@ def test_an_honest_bundle_passes_every_check_it_can(made):
     text = vb.to_text(report)
     assert report.ok, text
     assert got[1] == got[2] == got[3] == got[4] == got[5] == got[7] == vb.PASS, text
-    assert got[6] == vb.NOT_PROVEN  # no key desk yet, and it says so
+    assert got[6] == vb.PASS and "no key desk requests" in text
     assert "co-signed by acme-witness" in text and "RESULT: PASS" in text
     assert "5 decisions replayed and matched" in text
 

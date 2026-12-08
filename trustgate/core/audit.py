@@ -302,6 +302,32 @@ class AuditLedger:
 
         return AliveEntry.model_validate(self._append(build))
 
+    def write_effect(self, request_id: str, desk: str, method: str, url: str, status: int,
+                     response_sha256: str = "", response_bytes: int = 0, error: str = "",
+                     witnessed: dict | None = None):
+        """Record what a forwarded key desk request did. See `EffectEntry`."""
+        from trustgate.core.models import EffectEntry
+
+        def build(seq: int, prev_hash: str) -> dict:
+            return {
+                "seq": seq,
+                "kind": "effect",
+                "ts": time.time(),
+                "request_id": request_id,
+                "desk": desk,
+                "method": method,
+                "url": redact(url),
+                "status": int(status),
+                "response_sha256": response_sha256,
+                "response_bytes": int(response_bytes),
+                "error": redact(error),
+                "witnessed": {k: int(v) for k, v in (witnessed or {}).items()},
+                "engine_version": ENGINE_VERSION,
+                "prev_hash": prev_hash,
+            }
+
+        return EffectEntry.model_validate(self._append(build))
+
     def last_policy_digest(self) -> str:
         """The new_digest of the most recent policy_change entry, or ""."""
         for line in _lines_from_end(self.path) if self.path.is_file() else ():

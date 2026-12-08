@@ -422,6 +422,44 @@ class PolicyChangeEntry(BaseModel):
         return data
 
 
+class EffectEntry(BaseModel):
+    """What happened when the key desk forwarded an allowed request.
+
+    Written after the forward, so it is the effect, not the intent. `status` is
+    the upstream's HTTP status, or 0 when the forward failed (`error` says why).
+    `response_sha256` lets an auditor match a response someone kept. `witnessed`
+    is the decision line's receipt the desk held before it forwarded: the leaf
+    index and the checkpoint size. The token the desk added is never recorded.
+    """
+
+    seq: int
+    kind: str = "effect"
+    request_id: str
+    desk: str
+    method: str
+    url: str
+    status: int = 0
+    response_sha256: str = ""
+    response_bytes: int = 0
+    error: str = ""
+    witnessed: dict[str, int] = Field(default_factory=dict)
+    engine_version: str = ""
+    ts: float = 0.0
+    ts_ms: int | None = None
+    v: int = 1
+    key_id: str = ""
+    sig: str = ""
+    prev_hash: str
+    entry_hash: str = ""
+
+    @model_validator(mode="before")
+    @classmethod
+    def _time_from_ms(cls, data):
+        if isinstance(data, dict) and data.get("ts") is None and data.get("ts_ms") is not None:
+            data = {**data, "ts": int(data["ts_ms"]) / 1000}
+        return data
+
+
 class AliveEntry(BaseModel):
     """A heartbeat: "the gate was running at this time, under this policy".
 

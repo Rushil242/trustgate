@@ -372,7 +372,14 @@ class GuardRoom:
         except Exception as exc:  # noqa: BLE001
             return {"ok": True, "response": hook_mod._fail_safe(f"bad tool call: {exc}")}
         req.principal.id = f"unix:{caller_uid}" if caller_uid is not None else "unix:unknown"
+        return self.decide_request(req, caller_uid)
 
+    def decide_request(self, req, caller_uid: int | None) -> dict:
+        """Decide one action, hold it for a person or a receipt as needed.
+
+        The hook comes here through op_decide; the key desk calls it directly
+        with a request it built, so it knows the request id it is waiting on.
+        """
         record = replay.record_for(req, self.engine.c.source)
         base = {"protection_level": self.protection_level(caller_uid),
                 "request_digest": replay.request_digest(record)}
@@ -619,6 +626,11 @@ def serve(state_dir: str | Path, run_dir: str | Path, config: Config | None = No
     admin = _Server(run / "admin.sock", room, admin=True, mode=0o600)
     for server in (agent, admin):
         threading.Thread(target=server.serve_forever, daemon=True).start()
+    if room.cfg.keydesk.port and room.cfg.keydesk.routes:
+        from trustgate.guardroom.keydesk import KeyDesk, make_server
+
+        room.keydesk = make_server(KeyDesk(room), room.cfg.keydesk.port)
+        threading.Thread(target=room.keydesk.serve_forever, daemon=True).start()
     if ready is not None:
         ready.set()
     return agent, admin

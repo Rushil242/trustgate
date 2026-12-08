@@ -1,0 +1,265 @@
+"""Phase 5.3 and 5.4: the key desk. Each request is an action: decision,
+receipt, forward, effect. With the witness off, nothing leaves the machine."""
+
+from __future__ import annotations
+
+import json
+import urllib.request
+
+import pytest
+
+from tests.test_receipt_rule import FakeCloud, _room
+from trustgate.core.audit import AuditLedger
+from trustgate.core.config import KeyDeskRoute
+from trustgate.guardroom.keydesk import KeyDesk, make_server
+
+TOKEN = "ghp_realtoken_0123456789abcdef"
+
+POLICY = """version: 1
+principles:
+  - id: no-deletes-upstream
+    statement: "The agent may not delete anything through the key desk."
+    enforcement: deterministic
+    match:
+      action_type: [network]
+      any_pattern: ["^DELETE "]
+    effect: block
+"""
+
+
+class Upstream:
+    def __init__(self, status=200, body=b'{"ok": true}', echo=False):
+        self.calls: list[tuple[str, str, dict, bytes]] = []
+        self.status, self.body, self.echo = status, body, echo
+
+    def __call__(self, method, url, headers, body, timeout):
+        self.calls.append((method, url, dict(headers), body))
+        data = self.body + (headers.get("Authorization", "").encode() if self.echo else b"")
+        return self.status, {"Content-Type": "application/json", "Set-Cookie": "s=1"}, data, ""
+
+
+def _desk(tmp_path, mode="required", upstream=None, cloud=None, policy=POLICY):
+    room, cloud = _room(tmp_path, mode=mode, cloud=cloud)
+    if policy:
+        assert room.handle({"op": "policy-install", "policy_text": policy, "by": "test"},
+                           caller_uid=0, admin=True)["ok"]
+    token = tmp_path / "github.token"
+    token.write_text(TOKEN + "\n")
+    room.cfg.keydesk.routes["github"] = KeyDeskRoute(upstream="https://api.github.com",
+                                                     token_file=str(token))
+    upstream = upstream or Upstream()
+    return KeyDesk(room, forward=upstream), room, cloud, upstream
+
+
+def _lines(room):
+    return AuditLedger(room.ledger.path).read_all()
+
+
+def test_an_allowed_request_is_decided_witnessed_forwarded_and_recorded(tmp_path):
+    desk, room, cloud, up = _desk(tmp_path)
+    status, headers, body = desk.handle(
+        "GET", "/github/repos/acme/app/issues?state=open",
+        {"Authorization": "Bearer agent-made-this-up", "Accept": "application/json"}, b"")
+    assert (status, body) == (200, b'{"ok": true}')
+    assert "Set-Cookie" not in headers
+    method, url, sent, _ = up.calls[0]
+    assert (method, url) == ("GET", "https://api.github.com/repos/acme/app/issues?state=open")
+    assert sent["Authorization"] == f"Bearer {TOKEN}"  # the desk's token, not the agent's
+    assert sent["Accept"] == "application/json"
+
+    lines = _lines(room)
+    effect = next(e for e in lines if e.get("kind") == "effect")
+    decision = next(e for e in lines if e.get("kind", "decision") == "decision"
+                    and e["request_id"] == effect["request_id"])
+    assert decision["action_redacted"].startswith("GET https://api.github.com/repos/acme")
+    assert decision["effect"] == "allow"
+    assert effect["status"] == 200 and effect["desk"] == "github"
+    assert effect["seq"] > decision["seq"]
+    # The receipt the desk held was for this very decision line.
+    assert effect["witnessed"]["seq"] == decision["seq"]
+    assert decision["seq"] in cloud.held
+    # The token is nowhere in the log.
+    assert TOKEN not in room.ledger.path.read_text()
+
+
+def test_with_the_witness_off_nothing_leaves_the_machine(tmp_path):
+    for mode in ("off", "budget"):
+        desk, room, _, up = _desk(tmp_path / mode, mode=mode)
+        status, _, body = desk.handle("GET", "/github/user", {}, b"")
+        assert status == 503 and b"no receipt, no action" in body
+        assert up.calls == []
+
+
+def test_with_the_witness_down_nothing_leaves_the_machine(tmp_path):
+    desk, room, cloud, up = _desk(tmp_path)
+    cloud.down = True
+    status, _, body = desk.handle("GET", "/github/user", {}, b"")
+    assert status == 403 and b"receipt" in body
+    assert up.calls == []
+    assert not any(e.get("kind") == "effect" for e in _lines(room))
+
+
+def test_a_withheld_receipt_stops_the_forward(tmp_path):
+    desk, room, cloud, up = _desk(tmp_path)
+    cloud.withhold = True
+    status, _, _ = desk.handle("GET", "/github/user", {}, b"")
+    assert status == 403 and up.calls == []
+
+
+def test_the_policy_applies_to_desk_requests(tmp_path):
+    desk, room, _, up = _desk(tmp_path)
+    status, _, body = desk.handle("DELETE", "/github/repos/acme/app", {}, b"")
+    assert status == 403 and b"may not delete" in body
+    assert up.calls == []
+
+
+def test_unknown_route_and_big_body(tmp_path):
+    desk, room, _, up = _desk(tmp_path)
+    assert desk.handle("GET", "/stripe/v1/charges", {}, b"")[0] == 404
+    room.cfg.keydesk.max_body = 10
+    assert desk.handle("POST", "/github/x", {}, b"x" * 11)[0] == 413
+    assert up.calls == []
+
+
+def test_an_upstream_that_echoes_the_token_does_not_hand_it_over(tmp_path):
+    desk, room, _, up = _desk(tmp_path, upstream=Upstream(echo=True))
+    status, _, body = desk.handle("GET", "/github/user", {}, b"")
+    assert status == 502 and TOKEN.encode() not in body
+    effect = next(e for e in _lines(room) if e.get("kind") == "effect")
+    assert effect["status"] == 200 and "withheld" in effect["error"]
+    assert TOKEN not in room.ledger.path.read_text()
+
+
+def test_a_missing_token_file_is_recorded_not_forwarded(tmp_path):
+    desk, room, _, up = _desk(tmp_path)
+    (tmp_path / "github.token").unlink()
+    assert desk.handle("GET", "/github/user", {}, b"")[0] == 500
+    assert up.calls == []
+    effect = next(e for e in _lines(room) if e.get("kind") == "effect")
+    assert effect["status"] == 0 and "token file" in effect["error"]
+
+
+def test_the_http_server_listens_on_loopback_only(tmp_path):
+    desk, room, _, up = _desk(tmp_path)
+    server = make_server(desk, 0)
+    try:
+        host, port = server.server_address
+        assert host == "127.0.0.1"
+        import threading
+
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        req = urllib.request.Request(f"http://127.0.0.1:{port}/github/user",
+                                     headers={"Accept": "application/json"})
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            assert resp.status == 200 and json.loads(resp.read()) == {"ok": True}
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+@pytest.mark.parametrize("path", ["/github/../../etc", "/github/@evil.example/x"])
+def test_the_upstream_host_is_fixed_by_the_route(tmp_path, path):
+    desk, room, _, up = _desk(tmp_path)
+    desk.handle("GET", path, {}, b"")
+    for _, url, _, _ in up.calls:
+        assert url.startswith("https://api.github.com/")
+
+
+# -- check 6 of the offline verifier -------------------------------------------
+
+signing = pytest.importorskip("trustgate.core.signing")
+
+
+@pytest.fixture
+def desk_bundle(tmp_path):
+    from trustgate.core import bundle
+    from trustgate.core.receipts import DEFAULT_LOG_NAME
+
+    desk, room, cloud, up = _desk(tmp_path)
+    for path in ("/github/user", "/github/repos/acme/app"):
+        assert desk.handle("GET", path, {}, b"")[0] == 200
+    assert desk.handle("DELETE", "/github/repos/acme/app", {}, b"")[0] == 403
+    room.syncer.push_now()
+    signer = room.ledger.signer
+    out = tmp_path / "evidence.tgz"
+    bundle.make(room.ledger.path, out, state_dir=room.state,
+                public_keys={signer.key_id: signer.public_b64}, log_key=cloud.key.public_b64)
+    keys = {"machine_keys": {signer.key_id: signer.public_b64},
+            "log_keys": {DEFAULT_LOG_NAME: cloud.key.public_b64}}
+    return {"path": out, "keys": keys, "cloud": cloud}
+
+
+def test_the_bundle_shows_request_receipt_and_effect_and_passes(desk_bundle):
+    from trustgate.core import verify_bundle as vb
+
+    report = vb.verify(desk_bundle["path"], **desk_bundle["keys"],
+                       heads=[desk_bundle["cloud"].head_note()])
+    text = vb.to_text(report)
+    six = report.checks[5]
+    assert report.ok, text
+    assert six.status == vb.PASS and "2 of 2 effects followed a witnessed allow" in six.summary
+    assert report.checks[3].status == vb.PASS, text  # desk decisions replay too
+
+
+def _six(desk_bundle, change):
+    from trustgate.core import verify_bundle as vb
+
+    files = vb.read_bundle(desk_bundle["path"])
+    entries = [json.loads(x) for x in files["entries.jsonl"].decode().splitlines()]
+    change(entries, files)
+    return vb._check_key_desk(entries, files)
+
+
+def _first(entries, kind):
+    return next(e for e in entries if e.get("kind", "decision") == kind
+                and (kind != "decision" or e["principal"]["id"].startswith("keydesk:")))
+
+
+def test_check6_effect_with_no_decision_fails(desk_bundle):
+    def change(entries, files):
+        eff = _first(entries, "effect")
+        entries.remove(next(e for e in entries if e.get("request_id") == eff["request_id"]
+                            and e.get("kind", "decision") == "decision"))
+    c = _six(desk_bundle, change)
+    assert c.status == "FAIL" and any("no key desk decision" in p for p in c.problems)
+
+
+def test_check6_effect_after_a_block_fails(desk_bundle):
+    def change(entries, files):
+        eff = _first(entries, "effect")
+        d = next(e for e in entries if e.get("request_id") == eff["request_id"]
+                 and e.get("kind", "decision") == "decision")
+        d["effect"] = "block"
+    c = _six(desk_bundle, change)
+    assert c.status == "FAIL" and any("not allowed" in p for p in c.problems)
+
+
+def test_check6_effect_after_the_receipt_rule_refused_fails(desk_bundle):
+    def change(entries, files):
+        eff = _first(entries, "effect")
+        entries.insert(entries.index(eff), {
+            "kind": "resolution", "seq": eff["seq"] - 0.5, "request_id": eff["request_id"],
+            "outcome": "denied", "approver": {"id": "trustgate-witness"}})
+    c = _six(desk_bundle, change)
+    assert c.status == "FAIL" and any("receipt rule refused" in p for p in c.problems)
+
+
+def test_check6_a_wrong_receipt_fails(desk_bundle):
+    def change(entries, files):
+        _first(entries, "effect")["witnessed"]["index"] += 1
+    c = _six(desk_bundle, change)
+    assert c.status == "FAIL" and any("does not match" in p for p in c.problems)
+
+
+def test_check6_an_effect_witnessed_before_its_receipt_existed_fails(desk_bundle):
+    def change(entries, files):
+        _first(entries, "effect")["witnessed"]["tree_size"] = 10**6
+    c = _six(desk_bundle, change)
+    assert c.status == "FAIL" and any("before the receipt" in p for p in c.problems)
+
+
+def test_check6_an_allow_with_no_effect_is_not_proven(desk_bundle):
+    def change(entries, files):
+        entries.remove(_first(entries, "effect"))
+    c = _six(desk_bundle, change)
+    assert c.status == "NOT PROVEN" and any("no effect was recorded" in p for p in c.problems)

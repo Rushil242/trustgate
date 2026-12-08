@@ -14,7 +14,9 @@ public keys the reader passes in. Seven checks:
    Catches a changed gate, a swapped policy, an edited verdict.
 5. Every approval is a signed yes by a listed approver, over that action's
    card. Catches faked approvals.
-6. Every pass matches an entry (key desk). Catches actions outside a pass.
+6. Every key desk effect follows an allowed decision whose receipt the desk
+   held before the effect reached the witness. Catches calls made with the
+   real token that the gate never allowed, or before the receipt existed.
 7. Heartbeats are present; gaps are listed. Catches a machine that went quiet.
 
 Each check says PASS, FAIL, or NOT PROVEN (the bundle cannot show it either
@@ -147,8 +149,7 @@ def verify(path: str | Path, machine_keys: dict[str, str] | None = None,
     c3 = _check_witness(entries, files, manifest, log_keys, witnesses or {}, heads or [])
     c4 = _check_replay(entries, files, manifest)
     c5 = _check_approvals(entries, files, report)
-    c6 = Check(6, "Passes match entries", NOT_PROVEN, "no passes in this bundle",
-               ["the key desk (one-time passes) is not part of this install"])
+    c6 = _check_key_desk(entries, files)
     until = manifest.get("until") or (manifest.get("created_ms") or 0) / 1000 or None
     c7 = _check_heartbeats(entries, until)
     report.checks = [c1, c2, c3, c4, c5, c6, c7]
@@ -474,6 +475,74 @@ def _check_approvals(entries, files, report: Report) -> Check:
     from trustgate.core.signed_yes import check_approvals
 
     return check_approvals(entries, files, report, Check)
+
+
+DESK_PRINCIPAL = "keydesk:"
+WITNESS_APPROVER = "trustgate-witness"
+
+
+def _check_key_desk(entries: list[dict], files: dict[str, bytes]) -> Check:
+    c = Check(6, "Key desk effects follow witnessed allows")
+    receipts = {int(r["seq"]): r for r in _lines(files.get("receipts.jsonl", b""))}
+    decisions = {e["request_id"]: e for e in entries
+                 if e.get("kind", "decision") == "decision"
+                 and str((e.get("principal") or {}).get("id", "")).startswith(DESK_PRINCIPAL)}
+    answers: dict[str, list[dict]] = {}
+    for e in entries:
+        if e.get("kind") == "resolution":
+            answers.setdefault(e.get("request_id", ""), []).append(e)
+    effects = [e for e in entries if e.get("kind") == "effect"]
+    if not decisions and not effects:
+        c.summary = "no key desk requests in this bundle"
+        return c
+
+    done: set[str] = set()
+    good = 0
+    for eff in effects:
+        rid, seq = eff.get("request_id", ""), int(eff["seq"])
+        d = decisions.get(rid)
+        if d is None or int(d["seq"]) >= seq:
+            c.fail(f"seq {seq}: an effect with no key desk decision before it")
+            continue
+        done.add(rid)
+        earlier = [a for a in answers.get(rid, []) if int(a["seq"]) < seq]
+        if any((a.get("approver") or {}).get("id") == WITNESS_APPROVER for a in earlier):
+            c.fail(f"seq {seq}: forwarded although the receipt rule refused it")
+            continue
+        approved = [a for a in earlier if a.get("outcome") == "approved"
+                    and (a.get("approver") or {}).get("id") != WITNESS_APPROVER]
+        if d.get("effect") != "allow" and not (d.get("effect") == "escalate" and approved):
+            c.fail(f"seq {seq}: forwarded but the decision at seq {d['seq']} was "
+                   f"{d.get('effect')}, not allowed")
+            continue
+        held = eff.get("witnessed") or {}
+        allowed_at = {int(d["seq"])} | {int(a["seq"]) for a in approved}
+        if int(held.get("seq", -1)) not in allowed_at:
+            c.fail(f"seq {seq}: the receipt it names is not for the allow of this request")
+            continue
+        r = receipts.get(int(held["seq"]))
+        if r is None:
+            c.unproven(f"seq {seq}: the receipt the desk held is not in the bundle")
+            continue
+        if int(r.get("index", -1)) != int(held.get("index", -2)):
+            c.fail(f"seq {seq}: the receipt it names does not match the witness log")
+            continue
+        own = receipts.get(seq)
+        if own is None:
+            c.unproven(f"seq {seq}: the effect itself has no receipt, so its timing is not shown")
+            continue
+        if int(own["index"]) < int(held.get("tree_size", 1 << 62)):
+            c.fail(f"seq {seq}: the effect reached the witness before the receipt it names existed")
+            continue
+        good += 1
+    for rid, d in decisions.items():
+        refused = any((a.get("approver") or {}).get("id") == WITNESS_APPROVER
+                      for a in answers.get(rid, []))
+        if rid not in done and d.get("effect") == "allow" and not refused:
+            c.unproven(f"seq {d['seq']}: allowed, but no effect was recorded (the forward may "
+                       "have failed before it was written, or is still running)")
+    c.summary = f"{good} of {len(effects)} effects followed a witnessed allow"
+    return c
 
 
 def _check_heartbeats(entries, until: float | None = None) -> Check:

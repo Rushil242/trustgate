@@ -174,6 +174,29 @@ class WitnessConfig:
 
 
 @dataclass
+class KeyDeskRoute:
+    """One API behind the key desk. The token file is read on every request
+    and never written to the log; it must be readable only by the guard room."""
+
+    upstream: str
+    token_file: str
+    header: str = "Authorization"
+    prefix: str = "Bearer "
+
+
+@dataclass
+class KeyDeskConfig:
+    """The key desk: the agent calls http://127.0.0.1:<port>/<route>/..., the
+    desk checks the request like any action, adds the real token and forwards.
+    `port = 0` (the default) means no desk."""
+
+    port: int = 0
+    routes: dict[str, KeyDeskRoute] = field(default_factory=dict)
+    max_body: int = 1_000_000
+    timeout: float = 30.0
+
+
+@dataclass
 class Config:
     constitution_path: str = "trustgate.constitution.yaml"
     audit_path: str = field(default_factory=lambda: str(DEFAULT_HOME / "audit.jsonl"))
@@ -181,6 +204,7 @@ class Config:
     approval: ApprovalConfig = field(default_factory=ApprovalConfig)
     cloud: CloudConfig = field(default_factory=CloudConfig)
     witness: WitnessConfig = field(default_factory=WitnessConfig)
+    keydesk: KeyDeskConfig = field(default_factory=KeyDeskConfig)
     verbose: bool = False
 
     @classmethod
@@ -241,6 +265,21 @@ class Config:
                     witness.get("heartbeat_seconds", self.witness.heartbeat_seconds))
             except (TypeError, ValueError):
                 pass
+
+        desk = data.get("keydesk", {})
+        if isinstance(desk, dict):
+            try:
+                self.keydesk.port = int(desk.get("port", self.keydesk.port))
+                self.keydesk.max_body = int(desk.get("max_body", self.keydesk.max_body))
+                self.keydesk.timeout = float(desk.get("timeout", self.keydesk.timeout))
+            except (TypeError, ValueError):
+                pass
+            for name, route in (desk.get("routes") or {}).items():
+                if isinstance(route, dict) and route.get("upstream") and route.get("token_file"):
+                    self.keydesk.routes[str(name)] = KeyDeskRoute(
+                        upstream=str(route["upstream"]), token_file=str(route["token_file"]),
+                        header=str(route.get("header", "Authorization")),
+                        prefix=str(route.get("prefix", "Bearer ")))
 
         approval = data.get("approval", {})
         if isinstance(approval, dict):

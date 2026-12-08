@@ -59,19 +59,23 @@ class Syncer:
 
     def receipted_hash(self, seq: int) -> str:
         """The entry hash a verified receipt was issued for at `seq`, or ""."""
+        return str((self.receipt(seq) or {}).get("entry_hash", ""))
+
+    def receipt(self, seq: int) -> dict | None:
+        """The verified receipt kept for `seq`, or None."""
         path = sync.receipts_path(self.room.ledger)
         if not path.is_file():
-            return ""
+            return None
         for line in _lines_from_end(path):
             try:
                 record = json.loads(line)
             except ValueError:
                 continue
             if int(record.get("seq", -1)) == seq:
-                return str(record.get("entry_hash", ""))
+                return record
             if int(record.get("seq", -1)) < seq:
                 break
-        return ""
+        return None
 
     def push_now(self) -> sync.SyncResult:
         """Ship what the Cloud lacks and take the receipts. One at a time."""
