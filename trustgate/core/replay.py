@@ -18,6 +18,7 @@ shaped is reported as "not replayable", never as a match.
 
 from __future__ import annotations
 
+import functools
 import hashlib
 import json
 from dataclasses import dataclass
@@ -56,9 +57,18 @@ def _rules(reasons) -> list[str]:
     return sorted(str(r.get("rule_id", "")) for r in reasons or [])
 
 
+@functools.lru_cache(maxsize=64)
+def _policy(policy_text: str):
+    """A bundle holds one policy for thousands of decisions: parse it once.
+
+    The Constitution is not changed by a decision, so sharing it is safe."""
+    from trustgate.core.constitution import Constitution
+
+    return Constitution.from_yaml(policy_text, source="bundle")
+
+
 def replay(entry: dict, record: dict, policy_text: str) -> Replay:
     from trustgate.core.audit import action_digest
-    from trustgate.core.constitution import Constitution
     from trustgate.core.engine import Engine
     from trustgate.core.guards.action import ActionGuard
     from trustgate.core.guards.context import ContextGuard
@@ -77,7 +87,7 @@ def replay(entry: dict, record: dict, policy_text: str) -> Replay:
     shaped_by = {str(r.get("guard", "")) for r in entry.get("reasons") or []}
     if shaped_by & NOT_REPLAYABLE_GUARDS:
         return Replay("not_replayable", "shaped by a guard that reads the disk or a model")
-    c = Constitution.from_yaml(policy_text, source="bundle")
+    c = _policy(policy_text)
     if c.digest != entry.get("policy_digest"):
         return Replay("bad_record", "the policy file does not match the entry's policy_digest")
     action_guard = ActionGuard(c)
