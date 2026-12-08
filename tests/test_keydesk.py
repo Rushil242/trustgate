@@ -3,8 +3,10 @@ receipt, forward, effect. With the witness off, nothing leaves the machine."""
 
 from __future__ import annotations
 
+import base64
 import json
 import urllib.error
+import urllib.parse
 import urllib.request
 
 import pytest
@@ -506,3 +508,35 @@ def test_check6_two_effects_for_one_allow_fail(desk_bundle):
         entries.append({**eff, "seq": entries[-1]["seq"] + 1})
     c = _six(desk_bundle, change)
     assert c.status == "FAIL" and any("second effect" in p for p in c.problems)
+
+
+class EncodedEcho(Upstream):
+    def __init__(self, encode):
+        super().__init__()
+        self.encode = encode
+
+    def __call__(self, method, url, headers, body, timeout):
+        self.calls.append((method, url, dict(headers), body))
+        return 200, {"Content-Type": "application/json"}, self.encode(TOKEN), ""
+
+
+@pytest.mark.parametrize("name,encode", [
+    ("base64", lambda t: b'{"auth": "' + base64.b64encode(t.encode()) + b'"}'),
+    ("base64 inside Basic", lambda t: b"Basic " + base64.b64encode(b"user:" + t.encode())),
+    ("urlsafe base64 offset 1", lambda t: base64.urlsafe_b64encode(b"x" + t.encode())),
+    ("hex upper", lambda t: t.encode().hex().upper().encode()),
+    ("url-encoded", lambda t: urllib.parse.quote("tok=" + t + "/x", safe="").encode()),
+    ("json-escaped", lambda t: json.dumps({"t": t + "/"}).encode()),
+])
+def test_an_encoded_echo_of_the_token_is_withheld(tmp_path, name, encode):
+    desk, room, _, _ = _desk(tmp_path, upstream=EncodedEcho(encode))
+    status, _, body = desk.handle("GET", "/github/user", {}, b"")
+    assert status == 502, name
+    effect = next(e for e in _lines(room) if e.get("kind") == "effect")
+    assert "withheld" in effect["error"]
+
+
+def test_an_ordinary_answer_is_not_mistaken_for_an_echo(tmp_path):
+    body = json.dumps({"login": "octo", "id": 1, "blob": base64.b64encode(b"x" * 300).decode()})
+    desk, _, _, _ = _desk(tmp_path, upstream=Upstream(body=body.encode()))
+    assert desk.handle("GET", "/github/user", {}, b"")[0] == 200

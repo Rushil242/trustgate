@@ -291,7 +291,8 @@ refuses a token file that others can read. The desk:
 * never follows redirects (they would carry the token to another host);
 * refuses chunked bodies, drops slow clients after 10 seconds, and serves at
   most 16 requests at a time;
-* withholds a response whose body or headers contain the token.
+* withholds a response whose body or headers contain the token, as is or
+  encoded (base64 at any offset, URL-safe base64, hex, URL or JSON escaping).
 
 Any local process that can reach 127.0.0.1 can use the desk; on a shared
 machine, other users can too. The policy still decides each request. Block the upstream host in the

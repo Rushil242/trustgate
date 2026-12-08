@@ -22,10 +22,12 @@ so going around the desk fails at the operating system.
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import json
 import threading
 import urllib.error
+import urllib.parse
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -170,8 +172,8 @@ class KeyDesk:
         send[route.header] = route.prefix + token
         status, got, data, error = self.forward(method, url, send, body, self.cfg.timeout)
         back = {k: v for k, v in got.items() if k.lower() in _PASS_BACK}
-        echoed = bool(token) and (token.encode() in data
-                                  or any(token in str(v) for v in back.values()))
+        echoed = contains_token(token, data) or any(
+            contains_token(token, str(v).encode()) for v in back.values())
         if echoed:
             error = error or "response withheld from the agent: it contained the token"
         self.room.ledger.write_effect(
@@ -186,6 +188,37 @@ class KeyDesk:
         if status == 0:
             return _json(502, "the upstream did not answer")
         return status, back, data
+
+
+def token_forms(token: str) -> list[bytes]:
+    """The ways an upstream might send the token back: as is, URL-encoded, JSON-escaped,
+    hex, and base64 (standard and URL-safe) at any byte offset inside a longer value.
+
+    For base64 the token is encoded behind 0, 1 and 2 filler bytes, and only the middle
+    characters that depend on the token alone are kept, so a token in the middle of an
+    encoded blob (for example a Basic header) still matches. Lowercase forms are compared
+    against a lowercased body, so hex in either case matches.
+    """
+    raw = token.encode()
+    forms = {raw, urllib.parse.quote(token, safe="").encode(),
+             json.dumps(token)[1:-1].encode(), raw.hex().encode()}
+    for enc in (base64.b64encode, base64.urlsafe_b64encode):
+        for pad in range(3):
+            out = enc(b"\0" * pad + raw).rstrip(b"=")
+            core = out[4 if pad else 0: len(out) - 4]
+            if len(core) >= 12:
+                forms.add(core)
+    return sorted(f for f in forms if f)
+
+
+def contains_token(token: str, data: bytes) -> bool:
+    if not token:
+        return False
+    low = data.lower()
+    for form in token_forms(token):
+        if form in data or (form.isascii() and form.lower() == form and form in low):
+            return True
+    return False
 
 
 def make_server(desk: KeyDesk, port: int) -> ThreadingHTTPServer:

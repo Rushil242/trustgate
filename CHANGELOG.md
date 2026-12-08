@@ -34,6 +34,8 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   request is decided, waits for its witness receipt, is forwarded with the
   real token and leaves an `effect` line. Verifier check 6 ties every effect
   to a witnessed allow.
+  It also withholds an answer that sends the token back encoded (base64 at
+  any offset, hex, URL or JSON escaping).
 - **Heads** (`trustgate fetch-head`, `verify-bundle --head`): the Cloud's
   signed word on a machine's last line. A bundle with lines cut from its end,
   or a rewritten tail, now fails check 3 instead of passing.
