@@ -99,7 +99,7 @@ def put_entries(files, entries):
 
 
 def test_an_honest_bundle_passes_every_check_it_can(made):
-    report = vb.verify(made["path"], **made["keys"])
+    report = vb.verify(made["path"], **made["keys"], heads=[made["cloud"].head_note()])
     got = status(report)
     text = vb.to_text(report)
     assert report.ok, text
@@ -318,3 +318,74 @@ def test_the_cli_round_trip(made, tmp_path, capsys):
             "--log-key", f"{DEFAULT_LOG_NAME}={k['log_keys'][DEFAULT_LOG_NAME]}"]
     assert main(args) == 0
     assert "RESULT: PASS" in capsys.readouterr().out
+
+
+# -- the auditor's own question to the witness: the machine's head ----------------------
+
+
+def _drop_tail(n):
+    def change(files):
+        kept = entries_of(files)[:-n]
+        last = kept[-1]["seq"]
+        put_entries(files, kept)
+        files["receipts.jsonl"] = b"".join(
+            line + b"\n" for line in files["receipts.jsonl"].splitlines()
+            if json.loads(line)["seq"] <= last)
+        files["_manifest"] = json.dumps({"last_seq": last}).encode()
+    return change
+
+
+def test_without_a_head_even_an_honest_bundle_cannot_prove_its_end(made):
+    report = vb.verify(made["path"], **made["keys"])
+    assert status(report)[3] == vb.NOT_PROVEN and report.ok
+    assert "no lines after seq" in vb.to_text(report)
+
+
+def test_without_a_head_a_cut_tail_is_only_not_proven(made, tmp_path):
+    cut = rewrite(made["path"], _drop_tail(2), tmp_path / "cut.tgz")
+    report = vb.verify(cut, **made["keys"])
+    assert status(report)[3] == vb.NOT_PROVEN and report.ok
+    assert "fetch-head" in vb.to_text(report)
+
+
+def test_a_head_from_the_witness_turns_a_cut_tail_into_a_failure(made, tmp_path):
+    cut = rewrite(made["path"], _drop_tail(2), tmp_path / "cut.tgz")
+    report = vb.verify(cut, **made["keys"], heads=[made["cloud"].head_note()])
+    assert status(report)[3] == vb.FAIL and "lines were cut" in vb.to_text(report)
+
+
+def test_a_head_proves_an_honest_tail(made):
+    report = vb.verify(made["path"], **made["keys"], heads=[made["cloud"].head_note()])
+    assert status(report)[3] == vb.PASS, vb.to_text(report)
+
+
+def test_a_head_catches_a_rewritten_and_resigned_tail(made, tmp_path):
+    signer = made["signer"]
+
+    def change(files):
+        entries = entries_of(files)
+        entries[-1]["note"] = "rewritten"
+        prev = entries[-2]["entry_hash"]
+        e = entries[-1]
+        e.pop("sig", None)
+        e["entry_hash"] = compute_hash(hashed_body(e), prev)
+        e["sig"] = signer.sign(e["entry_hash"])
+        put_entries(files, entries)
+        files["receipts.jsonl"] = b"".join(  # leave out the receipt that would give it away
+            line + b"\n" for line in files["receipts.jsonl"].splitlines()
+            if json.loads(line)["seq"] != e["seq"])
+    edited = rewrite(made["path"], change, tmp_path / "edited.tgz")
+    assert status(vb.verify(edited, **made["keys"]))[3] == vb.NOT_PROVEN
+    report = vb.verify(edited, **made["keys"], heads=[made["cloud"].head_note()])
+    assert status(report)[3] == vb.FAIL and "history rewritten" in vb.to_text(report)
+
+
+def test_a_head_not_signed_by_the_log_key_fails(made):
+    forged = made["cloud"].head_note(key=signing.Signer.from_seed(bytes([3]) * 32))
+    report = vb.verify(made["path"], **made["keys"], heads=[forged])
+    assert status(report)[3] == vb.FAIL and "not signed by the witness" in vb.to_text(report)
+
+
+def test_a_head_for_another_machine_settles_nothing(made):
+    report = vb.verify(made["path"], **made["keys"], heads=[made["cloud"].head_note("db-9")])
+    assert status(report)[3] == vb.NOT_PROVEN and report.ok

@@ -803,14 +803,44 @@ def cmd_verify_bundle(args: argparse.Namespace) -> int:
     for key in args.machine_key or []:
         machine[key_id_for(base64.b64decode(key))] = key
     try:
+        heads = [Path(h).read_text(encoding="utf-8") for h in args.head or []]
         report = vb.verify(args.bundle, machine_keys=machine,
                            log_keys=pairs(args.log_key, "--log-key"),
-                           witnesses=pairs(args.witness, "--witness"))
+                           witnesses=pairs(args.witness, "--witness"), heads=heads)
     except vb.BundleError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return EXIT_ERROR
     print(vb.to_json(report) if args.json else vb.to_text(report), end="")
     return EXIT_OK if report.ok else EXIT_DENIED
+
+
+def cmd_fetch_head(args: argparse.Namespace) -> int:
+    """The auditor's own question to the witness: what is this machine's last line?
+
+    Run by the auditor with their own reviewer key (TRUSTGATE_CLOUD_KEY), not
+    taken from the bundle's maker. The note is checked again by verify-bundle.
+    """
+    import os
+    from urllib.parse import quote
+
+    from trustgate.core.sync import urllib_transport
+
+    key = os.environ.get("TRUSTGATE_CLOUD_KEY", "")
+    if not key:
+        print("error: set TRUSTGATE_CLOUD_KEY to a reviewer key", file=sys.stderr)
+        return EXIT_ERROR
+    status, body = urllib_transport(
+        "GET", f"{args.url.rstrip('/')}/v1/log/head?machine={quote(args.machine)}", None,
+        {"Authorization": f"Bearer {key}"}, 10.0)
+    if status != 200 or "note" not in body:
+        print(f"error: the Cloud answered {status}: {body.get('detail', body)}", file=sys.stderr)
+        return EXIT_ERROR
+    if args.out:
+        Path(args.out).write_text(body["note"], encoding="utf-8")
+        print(f"head for {args.machine} (seq {body.get('seq')}) written to {args.out}")
+    else:
+        print(body["note"], end="")
+    return EXIT_OK
 
 
 def cmd_approver_key(args: argparse.Namespace) -> int:
@@ -956,7 +986,16 @@ def build_parser() -> argparse.ArgumentParser:
                       help="the witness log's name and public key")
     p_vb.add_argument("--witness", action="append", metavar="NAME=KEY",
                       help="a second witness you trust; repeatable")
+    p_vb.add_argument("--head", action="append", metavar="FILE",
+                      help="a head note you fetched from the witness yourself "
+                           "(`trustgate fetch-head`); settles a cut or rewritten tail")
     p_vb.add_argument("--json", action="store_true", help="print JSON")
+
+    p_fh = sub.add_parser("fetch-head", help="ask the witness for a machine's last line, signed")
+    p_fh.add_argument("--url", required=True, help="the Cloud's address")
+    p_fh.add_argument("--machine", required=True, help="the machine's name")
+    p_fh.add_argument("-o", "--out", help="write the head note here")
+    p_fh.set_defaults(func=cmd_fetch_head)
     p_vb.set_defaults(func=cmd_verify_bundle)
 
     p_pending = sub.add_parser(

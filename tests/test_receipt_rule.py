@@ -36,6 +36,14 @@ class FakeCloud:
         body = cp.Checkpoint(f"{NAME}/t_test", len(self.leaves), merkle.root(self.leaves)).body()
         return cp.sign_note(body, NAME, self.key)
 
+    def head_note(self, machine="m1", key=None):
+        """This log's signed word on a machine's last line (GET /v1/log/head)."""
+        from trustgate.core.head import Head, sign
+
+        seq = max(self.held)
+        return sign(Head(f"{NAME}/t_test", machine, seq, self.held[seq], 1), NAME,
+                    key or self.key)
+
     def fork(self):
         self.leaves[0] = merkle.leaf_hash(b"a different history")
 

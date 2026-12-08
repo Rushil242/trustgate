@@ -118,8 +118,13 @@ def _b64(s: str) -> bytes:
 
 def verify(path: str | Path, machine_keys: dict[str, str] | None = None,
            log_keys: dict[str, str] | None = None,
-           witnesses: dict[str, str] | None = None) -> Report:
-    """Run all seven checks. Keys not given are taken from the bundle, and said so."""
+           witnesses: dict[str, str] | None = None,
+           heads: list[str] | None = None) -> Report:
+    """Run all seven checks. Keys not given are taken from the bundle, and said so.
+
+    `heads` are head notes the auditor fetched from the witness themselves
+    (`trustgate fetch-head`); see core/head.py for what they settle.
+    """
     files = read_bundle(path)
     manifest = json.loads(files["manifest.json"])
     report = Report(checks=[])
@@ -139,7 +144,7 @@ def verify(path: str | Path, machine_keys: dict[str, str] | None = None,
 
     c1 = _check_signatures(entries, machine_keys)
     c2 = _check_chain(entries, manifest, integrity)
-    c3 = _check_witness(entries, files, manifest, log_keys, witnesses or {})
+    c3 = _check_witness(entries, files, manifest, log_keys, witnesses or {}, heads or [])
     c4 = _check_replay(entries, files, manifest)
     c5 = _check_approvals(entries, files, report)
     c6 = Check(6, "Passes match entries", NOT_PROVEN, "no passes in this bundle",
@@ -272,7 +277,7 @@ class _Checkpoints:
         return ok
 
 
-def _check_witness(entries, files, manifest, log_keys, witnesses) -> Check:
+def _check_witness(entries, files, manifest, log_keys, witnesses, heads=()) -> Check:
     c = Check(3, "Witnessed, and the witness log only grew")
     log_name = manifest.get("log_name") or DEFAULT_LOG_NAME
     machine = manifest.get("machine") or ""
@@ -322,7 +327,8 @@ def _check_witness(entries, files, manifest, log_keys, witnesses) -> Check:
     if len(groups) > 1:
         c.fail(f"receipts point at {len(groups)} trees that no proof links together")
 
-    missing = sorted(s for s in by_seq if s not in receipts)
+    proven_to = _check_heads(c, heads, log_name, raw, machine, by_seq, manifest)
+    missing = sorted(s for s in by_seq if s not in receipts and s > proven_to)
     tail_from = max(receipts) + 1 if receipts else first
     middle = [s for s in missing if tail_from is not None and s < tail_from]
     tail = [s for s in missing if tail_from is None or s >= tail_from]
@@ -331,7 +337,14 @@ def _check_witness(entries, files, manifest, log_keys, witnesses) -> Check:
                f"(first: seq {middle[0]})")
     if tail:
         c.unproven(f"the last {len(tail)} entries were not yet witnessed when the bundle "
-                   "was made")
+                   "was made, or their receipts were left out. Fetch this machine's head "
+                   "from the witness yourself (trustgate fetch-head) and pass --head")
+    elif by_seq and proven_to < max(by_seq) and manifest.get("until") is None:
+        # A bundle that simply ends early looks complete. Only the witness can
+        # say this is really the last line.
+        c.unproven(f"nothing in the bundle shows that no lines after seq {max(by_seq)} were "
+                   "cut. Fetch this machine's head from the witness yourself "
+                   "(trustgate fetch-head) and pass --head")
     c.summary = f"{witnessed} of {len(entries)} entries witnessed"
 
     _check_cosigned(c, tree, files, witnesses, groups)
@@ -339,6 +352,45 @@ def _check_witness(entries, files, manifest, log_keys, witnesses) -> Check:
     for fork in tree.forks:
         c.fail(fork)
     return c
+
+
+def _check_heads(c: Check, heads, log_name: str, raw: str, machine: str, by_seq: dict,
+                 manifest: dict) -> int:
+    """Compare the witness's own word on this machine's last line with the bundle.
+
+    Returns the seq up to which the bundle is proven to be what the witness
+    holds (-1 if no head settles anything).
+    """
+    from trustgate.core.head import open_head
+
+    proven_to = -1
+    last = max(by_seq) if by_seq else -1
+    for note in heads:
+        try:
+            head = open_head(note, log_name, _b64(raw))
+        except ValueError as exc:
+            c.fail(f"a head does not check out: {exc}")
+            continue
+        if head.machine != machine:
+            c.unproven(f"a head for machine {head.machine!r}, not {machine!r}, was ignored")
+            continue
+        if head.seq > last:
+            if manifest.get("until") is None:
+                c.fail(f"the witness holds this machine's lines up to seq {head.seq}, but the "
+                       f"bundle stops at seq {last}: lines were cut")
+            else:
+                c.unproven(f"the witness holds lines up to seq {head.seq}; this bundle stops "
+                           f"at its end date (seq {last}), so a cut there cannot be ruled out")
+            continue
+        entry = by_seq.get(head.seq)
+        if entry is None:
+            c.unproven(f"the head is at seq {head.seq}, before this bundle starts")
+            continue
+        if entry.get("entry_hash") != head.entry_hash:
+            c.fail(f"seq {head.seq}: the witness's head is a different line (history rewritten)")
+            continue
+        proven_to = max(proven_to, head.seq)
+    return proven_to
 
 
 def _check_cosigned(c: Check, tree: _Checkpoints, files, witnesses, groups) -> None:
