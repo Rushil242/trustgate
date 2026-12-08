@@ -23,6 +23,9 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   per rule, with a two-person rule (`need: 2`). The gate holds the action
   until signatures over its effect card arrive and check out. New commands:
   `guardroom card`, `sign-card`, `approver-key`, `guardroom resolve --signed-yes`.
+- **Heads** (`trustgate fetch-head`, `verify-bundle --head`): the Cloud's
+  signed word on a machine's last line. A bundle with lines cut from its end,
+  or a rewritten tail, now fails check 3 instead of passing.
 
 ### Changed
 
@@ -30,6 +33,13 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   event after an escalation is recorded as outcome `ran`, with no person
   named and `gated: false`. Before, it was recorded as `approved` by the OS
   user, even in unattended runs where nobody saw anything.
+- **Very large inputs go to a person.** Text over 64,000 characters is not
+  parsed (rule `too-large-to-check`). A 5 MB command used to stall the gate.
+- **One round trip per witnessed action.** The Cloud sends the consistency
+  proof with the receipts. At 100 ms of network delay a decision takes about
+  210 ms, down from about 420 ms (self-measured).
+- **Faster offline check.** Replay parses each kept policy once: about 28 s
+  per 100,000 lines, down from about 6 minutes (self-measured).
 
 ### Added (guard room)
 

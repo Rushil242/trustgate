@@ -203,6 +203,31 @@ The verifier prints seven checks, each PASS, FAIL or NOT PROVEN:
 Keys passed on the command line are trusted. Keys read from the bundle itself
 are reported with a warning, because whoever made the bundle chose them.
 
+### Proving nothing was cut from the end
+
+A bundle on its own cannot show that lines after its last one were not
+deleted. The Cloud can: it signs a *head*, its word on the last line it holds
+for a machine. Fetch it with a reviewer key and pass it to the verifier:
+
+```bash
+TRUSTGATE_CLOUD_KEY=tgk_... trustgate fetch-head --url https://cloud.example \
+  --machine api-1 -o head.txt
+trustgate verify-bundle evidence.tgz --log-key trustgate.cloud/log=BASE64 --head head.txt
+```
+
+If the head is past the bundle's last line, check 3 fails ("lines were cut").
+If the head's hash differs from the bundle's line at that number, it fails
+("history rewritten"). Without a head, and with no `--until`, check 3 says
+NOT PROVEN for the end of the log.
+
+## Limits on what is checked
+
+* A command or tool input over 64,000 characters is not parsed. It is sent to
+  a person (rule `too-large-to-check`). Parsing such inputs took minutes and
+  stalled the gate.
+* With the witness on, each allowed action waits for one round trip to the
+  Cloud (the receipt and the proof that the log only grew come in one reply).
+
 ## What it does not do yet
 
 * In local approval mode, Claude Code shows its own prompt and does not tell
