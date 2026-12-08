@@ -197,7 +197,7 @@ The verifier prints seven checks, each PASS, FAIL or NOT PROVEN:
 | 3 | every line has a witness receipt, and the receipts agree (no fork) |
 | 4 | replaying each decision with the kept policy gives the same verdict |
 | 5 | every approval that needed a signed yes carries valid signatures; it names the key |
-| 6 | key desk effects (not built yet: always NOT PROVEN) |
+| 6 | every key desk effect follows an allowed, witnessed decision |
 | 7 | the heartbeat has no silent periods |
 
 Keys passed on the command line are trusted. Keys read from the bundle itself
@@ -219,6 +219,65 @@ If the head is past the bundle's last line, check 3 fails ("lines were cut").
 If the head's hash differs from the bundle's line at that number, it fails
 ("history rewritten"). Without a head, and with no `--until`, check 3 says
 NOT PROVEN for the end of the log.
+
+## The fence: stop secret reads at the operating system
+
+Rules read the text of a command, and a command can be spelled in endless
+ways. The fence stops the same reads at the OS, using Claude Code's sandbox.
+Make the settings from your policy:
+
+```bash
+trustgate sandbox-config -c policy.yaml --allow-host pypi.org \
+  --key-desk-port 8787 --desk-host api.github.com -o 60-trustgate-fence.json
+sudo cp 60-trustgate-fence.json "/Library/Application Support/ClaudeCode/managed-settings.d/"
+```
+
+What it sets:
+
+* every path a blocking file-read rule names (in the starter, `protect-secrets`)
+  cannot be read or written by shell commands (`sandbox.filesystem`) or by
+  Claude Code's Read, Edit and Write tools (`permissions.deny`);
+* the guard room's state folders cannot be read; Claude Code's settings,
+  hooks and the policy file cannot be written;
+* the network allows only the hosts you list, plus the key desk;
+* the sandbox must be available (`failIfUnavailable`) and commands cannot ask
+  to run outside it (`allowUnsandboxedCommands: false`).
+
+It warns about what it cannot express: the sandbox has no "except", so
+`!**/.env.example` is fenced off along with `.env`. Inside the fence, plain
+`trustgate` commands cannot read `~/.trustgate`; use the guard room's CLI as
+an admin.
+
+Secrets passed to the agent in environment variables are not files, so the
+fence cannot stop `printenv`. Keep tokens out of the agent's environment and
+use the key desk.
+
+## The key desk: tokens the agent never holds
+
+The agent calls `http://127.0.0.1:8787/<route>/...`. The desk turns each
+request into an action, decides it under the policy, waits for its witness
+receipt, adds the real token and forwards it. Then it writes an `effect` line
+with the status and a hash of the response. Configure it in the guard room's
+config:
+
+```toml
+[witness]
+mode = "required"        # the desk refuses to forward otherwise
+
+[keydesk]
+port = 8787
+
+[keydesk.routes.github]
+upstream = "https://api.github.com"
+token_file = "/Library/Application Support/TrustGate/state/tokens/github"
+# header = "Authorization"   prefix = "Bearer "   (the defaults)
+```
+
+The token file must be readable only by the guard room's user. The desk
+listens on 127.0.0.1 only, never follows redirects (they would carry the
+token to another host), drops any `Authorization` the agent sends, and
+withholds a response that contains the token. Block the upstream host in the
+fence (leave it out of `--allow-host`), so the desk is the only road.
 
 ## Limits on what is checked
 

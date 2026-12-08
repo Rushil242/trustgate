@@ -23,6 +23,15 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   per rule, with a two-person rule (`need: 2`). The gate holds the action
   until signatures over its effect card arrive and check out. New commands:
   `guardroom card`, `sign-card`, `approver-key`, `guardroom resolve --signed-yes`.
+- **The fence** (`trustgate sandbox-config`): Claude Code sandbox settings
+  made from the policy. Secret paths and the guard room's state cannot be
+  read, settings and hooks cannot be written, and the network reaches only
+  listed hosts. In a test with macOS's sandbox, all 14 secret-read spellings
+  from our bypass study failed at the OS (self-measured).
+- **Key desk**: a local proxy in the guard room that holds API tokens. Each
+  request is decided, waits for its witness receipt, is forwarded with the
+  real token and leaves an `effect` line. Verifier check 6 ties every effect
+  to a witnessed allow.
 - **Heads** (`trustgate fetch-head`, `verify-bundle --head`): the Cloud's
   signed word on a machine's last line. A bundle with lines cut from its end,
   or a rewritten tail, now fails check 3 instead of passing.
