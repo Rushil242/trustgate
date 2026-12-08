@@ -91,7 +91,11 @@ principles:
       any_pattern:
         # `| sh`, `| /bin/sh`, `| sudo -E bash -s`, and other interpreters.
         - "\\b(curl|wget)\\b.*\\|\\s*(sudo\\s+(-\\S+\\s+)*)?(\\S*/)?(ba|z|k|fi|da)?sh\\b"
-        - "\\b(curl|wget)\\b[^|]*\\|\\s*(sudo\\s+(-\\S+\\s+)*)?(\\S*/)?(python[0-9.]*|perl|ruby|node)\\b"
+        # An interpreter given its program inline (-c, -e) or a module (-m) reads the
+        # download as data, as in `curl ... | python3 -c "import json..."`: not this
+        # rule, unless that inline program runs its input (the pattern after).
+        - "\\b(curl|wget)\\b[^|]*\\|\\s*(sudo\\s+(-\\S+\\s+)*)?(\\S*/)?(python[0-9.]*|perl|ruby|node)\\b(?!(\\s+-[A-Za-z]+)*\\s+-[cem]\\b)"
+        - "\\b(curl|wget)\\b[^|]*\\|\\s*(sudo\\s+(-\\S+\\s+)*)?(\\S*/)?(python[0-9.]*|perl|ruby|node)\\b[\\s\\S]*\\b(exec|eval|compile|run_path|run_module|Function|system|popen)\\s*\\("
         # No pipe at all: the most common installer forms.
         - "\\b(ba|z|k|da)?sh\\s+-c\\s+[\"']?\\$\\(\\s*(curl|wget)\\b"
         - "\\b(ba|z|k|da)?sh\\s+<\\(\\s*(curl|wget)\\b"
