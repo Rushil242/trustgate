@@ -389,3 +389,17 @@ def test_a_head_not_signed_by_the_log_key_fails(made):
 def test_a_head_for_another_machine_settles_nothing(made):
     report = vb.verify(made["path"], **made["keys"], heads=[made["cloud"].head_note("db-9")])
     assert status(report)[3] == vb.NOT_PROVEN and report.ok
+
+
+def test_a_matching_head_proves_lines_whose_receipts_are_missing(made, tmp_path):
+    # The machine had not yet stored its newest receipt, but the witness holds the line:
+    # the head plus the hash chain prove it is the same line.
+    def change(files):
+        last = entries_of(files)[-1]["seq"]
+        files["receipts.jsonl"] = b"".join(
+            line + b"\n" for line in files["receipts.jsonl"].splitlines()
+            if json.loads(line)["seq"] != last)
+    lagging = rewrite(made["path"], change, tmp_path / "lag.tgz")
+    assert status(vb.verify(lagging, **made["keys"]))[3] == vb.NOT_PROVEN
+    report = vb.verify(lagging, **made["keys"], heads=[made["cloud"].head_note()])
+    assert status(report)[3] == vb.PASS, vb.to_text(report)
