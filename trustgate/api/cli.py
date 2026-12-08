@@ -898,6 +898,32 @@ def cmd_sign_card(args: argparse.Namespace) -> int:
     return EXIT_OK
 
 
+def cmd_sandbox_config(args: argparse.Namespace) -> int:
+    """Print Claude Code sandbox settings that fence the agent by the policy."""
+    from trustgate.core import fence
+    from trustgate.core.constitution import Constitution, ConstitutionError
+
+    path = Path(args.constitution).expanduser()
+    try:
+        constitution = Constitution.from_yaml(path.read_text(encoding="utf-8"))
+    except (OSError, ConstitutionError) as exc:
+        print(f"error: cannot read the policy: {exc}", file=sys.stderr)
+        return EXIT_ERROR
+    result = fence.build(constitution, policy_path=path, allow_hosts=args.allow_host or [],
+                         key_desk_port=args.key_desk_port,
+                         desk_hosts=args.desk_host or [])
+    text = json.dumps(result.settings, indent=2) + "\n"
+    if args.out:
+        Path(args.out).write_text(text, encoding="utf-8")
+        print(f"wrote {args.out}. Put it in Claude Code's managed settings folder "
+              "(owned by root) so the agent cannot change it.", file=sys.stderr)
+    else:
+        sys.stdout.write(text)
+    for warning in result.warnings:
+        print(f"WARNING: {warning}", file=sys.stderr)
+    return EXIT_OK
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="trustgate",
@@ -996,6 +1022,18 @@ def build_parser() -> argparse.ArgumentParser:
     p_fh.add_argument("--machine", required=True, help="the machine's name")
     p_fh.add_argument("-o", "--out", help="write the head note here")
     p_fh.set_defaults(func=cmd_fetch_head)
+
+    p_sb = sub.add_parser("sandbox-config",
+                          help="Claude Code sandbox settings that fence the agent by the policy")
+    p_sb.add_argument("-c", "--constitution", required=True, help="the policy YAML")
+    p_sb.add_argument("--allow-host", action="append",
+                      help="a host the agent may reach directly (repeat; *.example.com works)")
+    p_sb.add_argument("--key-desk-port", type=int, default=None,
+                      help="let the agent reach the key desk on 127.0.0.1 at this port")
+    p_sb.add_argument("--desk-host", action="append",
+                      help="a host the key desk serves; warns if it is also allowed directly")
+    p_sb.add_argument("-o", "--out", help="write the settings here")
+    p_sb.set_defaults(func=cmd_sandbox_config)
     p_vb.set_defaults(func=cmd_verify_bundle)
 
     p_pending = sub.add_parser(
