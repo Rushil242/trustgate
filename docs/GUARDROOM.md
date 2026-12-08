@@ -239,7 +239,12 @@ What it sets:
   Claude Code's Read, Edit and Write tools (`permissions.deny`);
 * the guard room's state folders cannot be read; Claude Code's settings,
   hooks and the policy file cannot be written;
-* the network allows only the hosts you list, plus the key desk;
+* the network allows only the hosts you list, plus the key desk; Claude
+  Code's WebFetch tool runs outside the sandbox, so it is denied outright;
+* `.mcp.json` and `~/.claude.json` cannot be written (an MCP server runs
+  outside the sandbox);
+* with `--guardroom-config`, the key desk's port, hosts and token files come
+  from the guard room's config, and the token files are fenced off;
 * the sandbox must be available (`failIfUnavailable`) and commands cannot ask
   to run outside it (`allowUnsandboxedCommands: false`).
 
@@ -273,10 +278,23 @@ token_file = "/Library/Application Support/TrustGate/state/tokens/github"
 # header = "Authorization"   prefix = "Bearer "   (the defaults)
 ```
 
-The token file must be readable only by the guard room's user. The desk
-listens on 127.0.0.1 only, never follows redirects (they would carry the
-token to another host), drops any `Authorization` the agent sends, and
-withholds a response that contains the token. Block the upstream host in the
+The token file must be readable only by the guard room's user; the desk
+refuses a token file that others can read. The desk:
+
+* listens on 127.0.0.1 only, and refuses a wrong `Host` header (DNS
+  rebinding) and any request from a web page (`Origin`, `Sec-Fetch-*`);
+* refuses paths a server might read differently (`..`, `//`, `%2e`, `%2f`,
+  `#`, backslashes), so the URL decided is the URL sent;
+* forwards only a short list of headers (Accept, Content-Type, User-Agent,
+  If-None-Match, If-Modified-Since, X-GitHub-Api-Version), and shows them to
+  the gate as part of the action;
+* never follows redirects (they would carry the token to another host);
+* refuses chunked bodies, drops slow clients after 10 seconds, and serves at
+  most 16 requests at a time;
+* withholds a response whose body or headers contain the token.
+
+Any local process that can reach 127.0.0.1 can use the desk; on a shared
+machine, other users can too. The policy still decides each request. Block the upstream host in the
 fence (leave it out of `--allow-host`), so the desk is the only road.
 
 ## Limits on what is checked
