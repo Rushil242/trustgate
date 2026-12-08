@@ -8,7 +8,7 @@ import urllib.request
 
 import pytest
 
-from tests.test_receipt_rule import FakeCloud, _room
+from tests.test_receipt_rule import _room
 from trustgate.core.audit import AuditLedger
 from trustgate.core.config import KeyDeskRoute
 from trustgate.guardroom.keydesk import KeyDesk, make_server
@@ -277,7 +277,12 @@ def test_the_desk_checks_the_receipt_itself_even_if_the_gate_lets_it_through(tmp
 def test_a_token_in_the_url_is_not_written_to_the_log(tmp_path):
     desk, room, _, up = _desk(tmp_path)
     leaked = "ghp_" + "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8"
-    desk.handle("GET", f"/github/user?access_token={leaked}", {}, b"")
+    # The secret guard refuses it: a token pasted by the agent never goes out.
+    assert desk.handle("GET", f"/github/user?access_token={leaked}", {}, b"")[0] == 403
+    assert up.calls == []
+    assert leaked not in room.ledger.path.read_text()
+    # And an effect line redacts its URL on its own, too.
+    room.ledger.write_effect("r1", "github", "GET", f"https://api.github.com/u?t={leaked}", 200)
     assert leaked not in room.ledger.path.read_text()
 
 
