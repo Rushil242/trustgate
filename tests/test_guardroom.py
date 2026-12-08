@@ -376,3 +376,24 @@ def test_pending_on_the_agent_socket_shows_only_your_own_actions(room):
     assert any(i["caller"] == "unix:99999" for i in everyone)
     forged = daemon.request(run / "agent.sock", {"op": "pending", "all": True, "_admin": True})
     assert all(i["caller"] != "unix:99999" for i in forged["pending"])
+
+
+def test_a_huge_command_is_not_parsed_but_sent_to_a_person(tmp_path):
+    """Study E9: shell parsing is quadratic, so a 5 MB command stalled the gate for
+    minutes, long enough for the host to skip the hook. Now it is not parsed."""
+    import time
+
+    from trustgate.core.config import Config
+    from trustgate.guardroom.daemon import GuardRoom
+
+    cfg = Config()
+    cfg.witness.heartbeat_seconds = 0
+    cfg.approval.mode = "local"
+    gr = GuardRoom(tmp_path / "state", cfg)
+    t0 = time.perf_counter()
+    reply = gr.handle({"op": "decide", "payload": {"tool_name": "Bash", "tool_input": {
+        "command": "echo " + "a" * 5_000_000 + "; rm -rf /"}}}, caller_uid=501, admin=False)
+    assert time.perf_counter() - t0 < 10
+    out = reply["response"]["hookSpecificOutput"]
+    assert out["permissionDecision"] == "ask" and "too-large-to-check" in out[
+        "permissionDecisionReason"]

@@ -302,12 +302,26 @@ def _match_detail(principle, req: ActionRequest) -> str:
     return f" (this action touches {hits[0]})" if hits else ""
 
 
+MAX_CHECKED_CHARS = 64_000
+"""Longest action text the rules read. Shell parsing (shlex) slows down with the
+square of the length: 0.4 MB took 5 s and 5 MB took minutes, long enough for
+the host to give up on the hook and run the tool anyway (study E9). A longer
+action is not parsed at all; it goes to a person."""
+
+
 class ActionGuard(BaseGuard):
     name = "action"
     self_markers: list[str] | None = None
     """Set by a replay to the markers recorded when the decision was made."""
 
     def check(self, req: ActionRequest) -> GuardResult:
+        size = len(req.action.raw or "")
+        if size > MAX_CHECKED_CHARS:
+            return GuardResult(verdict=Verdict.escalate, reasons=[Reason(
+                guard=self.name, rule_id="too-large-to-check",
+                message=(f"Built-in rule: this action is {size:,} characters long, more than "
+                         f"the {MAX_CHECKED_CHARS:,} the rules read, so a person must look"),
+                severity="high")])
         reasons: list[Reason] = []
         verdict = Verdict.allow
 
