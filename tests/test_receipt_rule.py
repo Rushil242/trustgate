@@ -42,6 +42,8 @@ class FakeCloud:
         if self.down:
             return 0, {"detail": "could not reach the cloud"}
         parsed = urlparse(url)
+        if "/v1/escalations/" in parsed.path:
+            return 404, {"detail": "no answer in the Cloud"}
         if parsed.path.endswith("/v1/log/consistency"):
             q = {k: int(v[0]) for k, v in parse_qs(parsed.query).items()}
             return 200, {"proof": b64(merkle.consistency_proof(self.leaves[:q["new"]], q["old"]))}
@@ -247,3 +249,63 @@ def test_the_pack_shows_an_action_refused_for_lack_of_a_receipt_as_stopped(tmp_p
     assert pack.effects.get("allow") == 1 and pack.effects.get("block") == 1
     assert pack.blocked[0]["reasons"][0]["rule_id"] == "receipt-rule"
     assert "receipt-rule" in evidence.to_markdown(pack)
+
+
+def _approve_while_held(room, command, *, cloud_down_after_hold=None):
+    import threading
+
+    out = {}
+
+    def run():
+        out["answer"] = _decide(room, command)
+    t = threading.Thread(target=run)
+    t.start()
+    for _ in range(250):
+        pending = room.handle({"op": "pending"}, caller_uid=0, admin=True)["pending"]
+        if pending:
+            break
+        time.sleep(0.02)
+    else:
+        raise AssertionError("never held")
+    if cloud_down_after_hold is not None:
+        cloud_down_after_hold.down = True
+    reply = room.handle({"op": "resolve", "request_id": pending[-1]["request_id"],
+                         "outcome": "approved", "approver": "Priya"}, caller_uid=0, admin=True)
+    assert reply["ok"], reply
+    t.join(10)
+    return out["answer"], reply["entry"]
+
+
+def _held_room(tmp_path):
+    room, cloud = _room(tmp_path)
+    room.cfg.approval.mode, room.cfg.approval.timeout = "remote", 5
+    room.cfg.approval.poll_interval = 0.05
+    # Fleet mode: the Cloud has no answer, so the admin socket's must count.
+    return room, cloud
+
+
+def test_an_approved_action_still_needs_the_receipt_for_its_approval(tmp_path):
+    room, cloud = _held_room(tmp_path)
+    (permission, reason), entry = _approve_while_held(room, "terraform destroy",
+                                                      cloud_down_after_hold=cloud)
+    assert permission == "deny" and "approved, but no receipt, no action" in reason
+    last = AuditLedger(room.ledger.path).read_all()[-1]
+    assert last["approver"]["id"] == "trustgate-witness" and last["outcome"] == "denied"
+
+
+def test_an_approved_action_runs_once_its_approval_is_witnessed(tmp_path):
+    room, cloud = _held_room(tmp_path)
+    (permission, _), entry = _approve_while_held(room, "terraform destroy")
+    assert permission == "allow"
+    assert room.syncer.receipted_hash(entry["seq"]) == entry["entry_hash"]
+
+
+def test_the_pack_shows_the_witness_stopped_an_approved_action(tmp_path):
+    from trustgate.core import evidence
+
+    room, cloud = _held_room(tmp_path)
+    _approve_while_held(room, "terraform destroy", cloud_down_after_hold=cloud)
+    pack = evidence.build(AuditLedger(room.ledger.path))
+    row = next(e for e in pack.escalations if "terraform" in e["action_redacted"])
+    assert row["resolution"]["outcome"] == "denied"
+    assert row["resolution"]["approver"]["id"] == "trustgate-witness"

@@ -313,9 +313,12 @@ def build_from_entries(
         if effect == "block":
             pack.blocked.append(entry)
         elif effect == "escalate":
-            pack.escalations.append(
-                {**entry, "resolution": resolutions.get(entry.get("request_id", ""))}
-            )
+            # The receipt rule can stop an approved action too (no receipt for
+            # the approval): then the witness's refusal is the last word.
+            last = resolutions.get(entry.get("request_id", ""))
+            if override is not None and entry.get("effect") == "escalate":
+                last = override
+            pack.escalations.append({**entry, "resolution": last})
 
     _policy_warnings(pack)
     return pack

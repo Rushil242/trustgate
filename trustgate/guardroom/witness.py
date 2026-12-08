@@ -96,12 +96,18 @@ class Syncer:
         _, next_seq = self.room.ledger._tail()
         return max(0, next_seq - 1 - self.witnessed_seq)
 
-    def gate(self, request_id: str) -> tuple[str, str] | None:
-        """None to keep the allow, or (permission, reason) to override it."""
+    def gate(self, request_id: str, at: tuple[int, str] | None = None) -> tuple[str, str] | None:
+        """None to keep the allow, or (permission, reason) to override it.
+
+        `at` is the (seq, entry_hash) that must hold a receipt. By default the
+        action's own decision line; for an approved escalation, the approval
+        line, whose receipt also covers the question before it in the chain.
+        """
         w = self.room.cfg.witness
         if w.mode == "required":
             res = self.push_now()
-            seq = self.room.ledger.seq_of.get(request_id)
+            seq, want = at or (self.room.ledger.seq_of.get(request_id),
+                               self.room.ledger.hash_of.get(request_id))
             if res.witness_error:
                 return "deny", f"the Cloud's receipts did not check out: {res.witness_error}"
             if res.rejected:
@@ -112,7 +118,7 @@ class Syncer:
                 return "deny", "receipts cannot be checked: set [cloud] log_key"
             # A receipt counts only for the exact entry it was issued for, not
             # for whatever now sits at the same position.
-            if seq is None or self.receipted_hash(seq) != self.room.ledger.hash_of.get(request_id):
+            if seq is None or self.receipted_hash(seq) != want:
                 return "deny", "the Cloud did not return a receipt for this action"
             return None
         if w.mode == "budget":

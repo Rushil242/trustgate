@@ -66,6 +66,8 @@ class IndexedLedger(AuditLedger):
         """Request id -> seq of its decision, for the receipt rule."""
         self.cards: dict[str, tuple[dict, str]] = {}
         """Request id -> (effect card, its hash), for escalations that need a signed yes."""
+        self.answer_at: dict[str, tuple[int, str]] = {}
+        """Request id -> (seq, hash) of its latest resolution line, for the receipt rule."""
         check = self.verify()
         self.chain_ok_at_start = bool(check.ok)
         if check.ok:
@@ -91,6 +93,7 @@ class IndexedLedger(AuditLedger):
 
     def write_resolution(self, *args, counts_as_answer: bool = True, **kwargs):
         entry = super().write_resolution(*args, **kwargs)
+        self.answer_at[entry.request_id] = (entry.seq, entry.entry_hash)
         if counts_as_answer:
             self._answers[entry.request_id] = entry.model_dump(mode="json")
         return entry
@@ -110,6 +113,26 @@ class _RecordOnly:
 
     def __getattr__(self, name):
         return getattr(self._ledger, name)
+
+
+class _EitherAnswers:
+    """The admin socket's answer if there is one, else the Cloud's.
+
+    Both are real answers in the guard room: the first comes only from root on
+    admin.sock and is kept in the daemon's memory (never read back from the
+    file), the second from a reviewer in the Cloud. Without this, a local
+    `sudo ... resolve` on a machine in fleet mode was never seen and the action
+    simply expired.
+    """
+
+    def __init__(self, local, cloud) -> None:
+        self.local, self.cloud = local, cloud
+
+    def find_resolution(self, request_id: str):
+        return self.local.find_resolution(request_id) or self.cloud.find_resolution(request_id)
+
+    def write_resolution(self, *args, **kwargs):
+        return self.cloud.write_resolution(*args, **kwargs)
 
 
 class _SignedAnswers:
@@ -178,6 +201,8 @@ class GuardRoom:
         from trustgate.guardroom.witness import Syncer
 
         self.syncer = Syncer(self, transport)
+        self.transport = transport
+        """For tests: how the Cloud is reached. None means real HTTP."""
 
     # -- building ---------------------------------------------------------
 
@@ -362,7 +387,10 @@ class GuardRoom:
             if self.cfg.cloud.enabled:
                 from trustgate.core.sync import CloudResolutions
 
-                source = CloudResolutions(self.cfg.cloud, self.ledger)
+                source = _EitherAnswers(self.ledger,
+                                        CloudResolutions(self.cfg.cloud, self.ledger,
+                                                         **({"transport": self.transport}
+                                                            if self.transport else {})))
             if signed:
                 source = _SignedAnswers(source, self)
             self.waiting.add(decision.request_id)
@@ -370,6 +398,17 @@ class GuardRoom:
                 response = hook_mod._await_remote_decision(decision, self.cfg, source=source)
             finally:
                 self.waiting.discard(decision.request_id)
+            permission = response.get("hookSpecificOutput", {}).get("permissionDecision")
+            if permission == "allow" and self.cfg.witness.active:
+                # An approved action follows the receipt rule too: the question
+                # and its approval must be witnessed before the action runs.
+                rid = decision.request_id
+                override = self.syncer.gate(rid, at=self.ledger.answer_at.get(rid))
+                if override is not None:
+                    permission, reason = override
+                    self.syncer.record_override(rid, permission, reason)
+                    return {"ok": True, "response": hook_mod._response(
+                        permission, f"TrustGate: approved, but no receipt, no action. {reason}.")}
             return {"ok": True, "response": response}
         if decision.effect.value == "allow" and self.cfg.witness.active:
             override = self.syncer.gate(decision.request_id)
