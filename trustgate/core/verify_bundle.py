@@ -36,6 +36,7 @@ from pathlib import Path
 from trustgate.core import checkpoint as cp
 from trustgate.core import merkle
 from trustgate.core.audit import GENESIS_HASH, check_canonical, compute_hash, hashed_body
+from trustgate.core.guards.secret import redact
 from trustgate.core.receipts import DEFAULT_LOG_NAME, leaf_for
 
 MAX_BUNDLE_BYTES = 512 * 1024 * 1024
@@ -504,7 +505,20 @@ def _check_key_desk(entries: list[dict], files: dict[str, bytes]) -> Check:
         if d is None or int(d["seq"]) >= seq:
             c.fail(f"seq {seq}: an effect with no key desk decision before it")
             continue
+        if rid in done:
+            c.fail(f"seq {seq}: a second effect for one allowed request")
+            continue
         done.add(rid)
+        record = files.get(f"requests/{rid}.json")
+        if record is None:
+            c.unproven(f"seq {seq}: the decided request is not in the bundle, so the effect "
+                       "cannot be compared with it")
+        else:
+            params = (json.loads(record).get("request", {}).get("action") or {}).get("params", {})
+            sent = (params.get("method"), redact(str(params.get("url", ""))), params.get("desk"))
+            if sent != (eff.get("method"), eff.get("url"), eff.get("desk")):
+                c.fail(f"seq {seq}: the effect is not for the request that was decided")
+                continue
         earlier = [a for a in answers.get(rid, []) if int(a["seq"]) < seq]
         if any((a.get("approver") or {}).get("id") == WITNESS_APPROVER for a in earlier):
             c.fail(f"seq {seq}: forwarded although the receipt rule refused it")

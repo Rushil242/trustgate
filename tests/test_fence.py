@@ -123,3 +123,35 @@ def test_cli_writes_valid_settings(tmp_path, capsys):
 def test_cli_refuses_a_missing_policy(tmp_path, capsys):
     assert cli_main(["sandbox-config", "-c", str(tmp_path / "nope.yaml")]) == 1
     assert "cannot read the policy" in capsys.readouterr().err
+
+
+def test_mcp_config_and_webfetch_are_closed():
+    s = fence.build(_starter()).settings
+    for path in ("./.mcp.json", "~/.claude.json"):
+        assert path in s["sandbox"]["filesystem"]["denyWrite"]
+        assert f"Edit({path})" in s["permissions"]["deny"]
+    assert "WebFetch" in s["permissions"]["deny"]
+
+
+def test_secret_globs_cover_the_whole_disk_for_shell_commands():
+    deny = fence.build(_starter()).settings["sandbox"]["filesystem"]["denyRead"]
+    assert "/**/.env" in deny and "/**/.ssh/**" in deny
+
+
+def test_the_guardroom_config_supplies_desk_hosts_and_tokens(tmp_path, capsys):
+    cfg = tmp_path / "guardroom.toml"
+    cfg.write_text("""
+[keydesk]
+port = 8787
+[keydesk.routes.github]
+upstream = "https://api.github.com"
+token_file = "/var/lib/trustgate/tokens/github"
+""")
+    out = tmp_path / "fence.json"
+    assert cli_main(["sandbox-config", "-c", str(STARTER), "--guardroom-config", str(cfg),
+                     "--allow-host", "api.github.com", "-o", str(out)]) == 0
+    s = json.loads(out.read_text())
+    assert "127.0.0.1:8787" in s["sandbox"]["network"]["allowedDomains"]
+    assert "/var/lib/trustgate/tokens/github" in s["sandbox"]["filesystem"]["denyRead"]
+    assert "Read(//var/lib/trustgate/tokens/github)" in s["permissions"]["deny"]
+    assert "go around the desk" in capsys.readouterr().err

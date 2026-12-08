@@ -46,6 +46,7 @@ def _desk(tmp_path, mode="required", upstream=None, cloud=None, policy=POLICY):
                            caller_uid=0, admin=True)["ok"]
     token = tmp_path / "github.token"
     token.write_text(TOKEN + "\n")
+    token.chmod(0o600)
     room.cfg.keydesk.routes["github"] = KeyDeskRoute(upstream="https://api.github.com",
                                                      token_file=str(token))
     upstream = upstream or Upstream()
@@ -357,6 +358,7 @@ def test_live_desk_through_the_daemon_with_the_real_forwarder(tmp_path):
     cfg.witness.mode, cfg.witness.heartbeat_seconds = "required", 0
     token = tmp_path / "token"
     token.write_text(TOKEN)
+    token.chmod(0o600)
     cfg.keydesk.port = port
     cfg.keydesk.routes["github"] = KeyDeskRoute(
         upstream=f"http://127.0.0.1:{api.server_address[1]}", token_file=str(token))
@@ -388,3 +390,119 @@ def test_live_desk_through_the_daemon_with_the_real_forwarder(tmp_path):
 class _NoFollow(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, *a, **k):
         return None
+
+
+# -- after the third-person review ---------------------------------------------
+
+
+@pytest.mark.parametrize("path", [
+    "/github/../private", "/github/repos/acme/../private", "/github/%2e%2e/private",
+    "/github/repos%2Facme", "/github/app#/../private", "/github/a//b", "/github/a/./b",
+    "/github/a\\b", "/github/a b", "/github/a%00b",
+])
+def test_paths_that_could_be_folded_differently_are_refused(tmp_path, path):
+    desk, room, _, up = _desk(tmp_path)
+    status, _, _ = desk.handle("GET", path, {}, b"")
+    assert status == 400 and up.calls == []
+
+
+def test_ordinary_paths_and_queries_still_work(tmp_path):
+    desk, room, _, up = _desk(tmp_path)
+    assert desk.handle("GET", "/github/repos/acme/app/issues?state=open&per_page=5",
+                       {}, b"")[0] == 200
+    assert desk.handle("GET", "/github/search/code?q=a%20b", {}, b"")[0] == 200
+
+
+def test_only_listed_headers_go_upstream_and_the_gate_sees_them(tmp_path):
+    desk, room, _, up = _desk(tmp_path)
+    desk.handle("POST", "/github/repos/acme/app/issues",
+                {"X-HTTP-Method-Override": "DELETE", "Content-Type": "application/json",
+                 "X-Api-Key": "k", "Cookie": "c"}, b"{}")
+    _, _, sent, _ = up.calls[0]
+    assert "X-HTTP-Method-Override" not in sent and "Cookie" not in sent
+    assert sent["Content-Type"] == "application/json"
+    # The decided request names the headers that were forwarded, and only those.
+    decision = next(e for e in _lines(room) if e.get("kind", "decision") == "decision"
+                    and "POST" in e["action_redacted"])
+    assert "Content-Type: application/json" in decision["action_redacted"]
+    assert "Override" not in decision["action_redacted"]
+
+
+def test_a_token_file_others_can_read_is_not_used(tmp_path):
+    desk, room, _, up = _desk(tmp_path)
+    (tmp_path / "github.token").chmod(0o644)
+    assert desk.handle("GET", "/github/user", {}, b"")[0] == 500
+    assert up.calls == []
+    effect = next(e for e in _lines(room) if e.get("kind") == "effect")
+    assert "readable by other users" in effect["error"]
+
+
+def test_a_token_echoed_in_a_header_is_withheld(tmp_path):
+    class Leaky(Upstream):
+        def __call__(self, method, url, headers, body, timeout):
+            self.calls.append((method, url, dict(headers), body))
+            return 302, {"Location": "https://x/?t=" + headers["Authorization"]}, b"", ""
+
+    desk, room, _, up = _desk(tmp_path, upstream=Leaky())
+    status, headers, body = desk.handle("GET", "/github/user", {}, b"")
+    assert status == 502 and TOKEN not in json.dumps(headers) and TOKEN.encode() not in body
+
+
+def _raw_http(port, request: bytes) -> bytes:
+    import socket
+
+    with socket.create_connection(("127.0.0.1", port), timeout=10) as s:
+        s.sendall(request)
+        data = b""
+        while chunk := s.recv(65536):
+            data += chunk
+    return data
+
+
+@pytest.fixture
+def served(tmp_path):
+    import threading
+
+    desk, room, _, up = _desk(tmp_path)
+    server = make_server(desk, 0)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    yield server.server_address[1], up
+    server.shutdown()
+    server.server_close()
+
+
+@pytest.mark.parametrize("extra, code", [
+    (b"Host: evil.example\r\n", b"403"),
+    (b"Host: 127.0.0.1:{port}\r\nOrigin: https://evil.example\r\n", b"403"),
+    (b"Host: 127.0.0.1:{port}\r\nSec-Fetch-Mode: no-cors\r\n", b"403"),
+    (b"Host: 127.0.0.1:{port}\r\nTransfer-Encoding: chunked\r\n", b"411"),
+])
+def test_browsers_rebinding_and_chunked_bodies_are_refused(served, extra, code):
+    port, up = served
+    extra = extra.replace(b"{port}", str(port).encode())
+    reply = _raw_http(port, b"POST /github/x HTTP/1.1\r\n" + extra +
+                      b"Content-Type: text/plain\r\n\r\n5\r\nhello\r\n0\r\n\r\n")
+    assert reply.split(b" ")[1] == code
+    assert up.calls == []
+
+
+def test_a_proper_local_call_is_served(served):
+    port, up = served
+    reply = _raw_http(port, f"GET /github/user HTTP/1.1\r\nHost: localhost:{port}\r\n\r\n"
+                      .encode())
+    assert reply.split(b" ")[1] == b"200" and len(up.calls) == 1
+
+
+def test_check6_an_effect_for_a_different_url_fails(desk_bundle):
+    def change(entries, files):
+        _first(entries, "effect")["url"] = "https://api.github.com/repos/acme/private"
+    c = _six(desk_bundle, change)
+    assert c.status == "FAIL" and any("not for the request" in p for p in c.problems)
+
+
+def test_check6_two_effects_for_one_allow_fail(desk_bundle):
+    def change(entries, files):
+        eff = _first(entries, "effect")
+        entries.append({**eff, "seq": entries[-1]["seq"] + 1})
+    c = _six(desk_bundle, change)
+    assert c.status == "FAIL" and any("second effect" in p for p in c.problems)

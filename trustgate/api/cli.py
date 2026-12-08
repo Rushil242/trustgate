@@ -909,9 +909,20 @@ def cmd_sandbox_config(args: argparse.Namespace) -> int:
     except (OSError, ConstitutionError) as exc:
         print(f"error: cannot read the policy: {exc}", file=sys.stderr)
         return EXIT_ERROR
+    port, desk_hosts, token_files = args.key_desk_port, list(args.desk_host or []), []
+    if args.guardroom_config:
+        from urllib.parse import urlparse
+
+        from trustgate.core.config import Config
+
+        desk = Config.load(args.guardroom_config).keydesk
+        port = port or desk.port or None
+        for route in desk.routes.values():
+            desk_hosts.append(urlparse(route.upstream).hostname or "")
+            token_files.append(route.token_file)
     result = fence.build(constitution, policy_path=path, allow_hosts=args.allow_host or [],
-                         key_desk_port=args.key_desk_port,
-                         desk_hosts=args.desk_host or [])
+                         key_desk_port=port, desk_hosts=[h for h in desk_hosts if h],
+                         token_files=token_files)
     text = json.dumps(result.settings, indent=2) + "\n"
     if args.out:
         Path(args.out).write_text(text, encoding="utf-8")
@@ -1032,6 +1043,9 @@ def build_parser() -> argparse.ArgumentParser:
                       help="let the agent reach the key desk on 127.0.0.1 at this port")
     p_sb.add_argument("--desk-host", action="append",
                       help="a host the key desk serves; warns if it is also allowed directly")
+    p_sb.add_argument("--guardroom-config",
+                      help="the guard room's config: takes the key desk port, hosts and token "
+                           "files from it")
     p_sb.add_argument("-o", "--out", help="write the settings here")
     p_sb.set_defaults(func=cmd_sandbox_config)
     p_vb.set_defaults(func=cmd_verify_bundle)

@@ -12,7 +12,9 @@ What goes in:
     (in the starter policy, `protect-secrets`): no reading, no writing;
   * TrustGate's own folders (state, keys, ledger, policy, hooks, Claude Code's
     settings): no writing, and no reading of the guard room's state;
-  * the network: only the hosts you list, plus the key desk on 127.0.0.1.
+  * the network: only the hosts you list, plus the key desk on 127.0.0.1;
+    Claude Code's WebFetch tool, which runs outside the sandbox, is denied;
+  * the key desk's token files, read from the guard room config.
 
 What cannot go in, and is reported as a warning:
   * `!` exceptions (`!**/.env.example`). The sandbox has no "except", so
@@ -51,6 +53,9 @@ CONTROL_PATHS: tuple[str, ...] = (
     "./.claude/settings.local.json",
     "./.claude/hooks/",
     "./.trustgate/",
+    # MCP servers run outside the sandbox as the user: adding one is a way out.
+    "./.mcp.json",
+    "~/.claude.json",
 )
 KEY_DESK_PORT = 8787
 
@@ -66,9 +71,9 @@ def _sandbox_path(glob: str) -> list[str]:
     if glob.startswith(("/", "~/", "./")):
         return [glob]
     if glob.startswith("**/"):
-        # Anywhere under the home folder, and anywhere in the project (which
-        # may live outside home, for example /srv/app).
-        return [f"~/{glob}", f"./{glob}"]
+        # Anywhere on the disk (/tmp, /opt, other volumes), and spelled again
+        # for home and the project in case a runtime anchors globs there.
+        return [f"/{glob}", f"~/{glob}", f"./{glob}"]
     return [f"./{glob}"]
 
 
@@ -111,7 +116,8 @@ def secret_globs(constitution: Constitution) -> tuple[list[str], list[str]]:
 
 def build(constitution: Constitution, *, policy_path: str | Path | None = None,
           allow_hosts: list[str] | tuple[str, ...] = (), key_desk_port: int | None = None,
-          desk_hosts: list[str] | tuple[str, ...] = ()) -> Fence:
+          desk_hosts: list[str] | tuple[str, ...] = (),
+          token_files: list[str] | tuple[str, ...] = ()) -> Fence:
     """Claude Code settings that fence the agent according to this policy."""
     warnings: list[str] = []
     fenced, exceptions = secret_globs(constitution)
@@ -131,6 +137,11 @@ def build(constitution: Constitution, *, policy_path: str | Path | None = None,
         # A Read deny also stops Edit and Write on the same path.
         deny_rules.append(f"Read({_rule_path(glob)})")
 
+    for path in token_files:
+        # The key desk's tokens: only the guard room may read them.
+        deny_read.append(path)
+        deny_write.append(path)
+        deny_rules.append(f"Read({_rule_path(path)})")
     for path in STATE_DIRS:
         where, glob = _tree(path)
         deny_read.append(where)
@@ -151,6 +162,8 @@ def build(constitution: Constitution, *, policy_path: str | Path | None = None,
                             "the agent can go around the desk; remove it from the allowed hosts")
     if key_desk_port:
         hosts.append(f"127.0.0.1:{key_desk_port}")
+    warnings.append("WebFetch is denied: it runs outside the sandbox, so the host list cannot "
+                    "bind it. Shell tools reach the listed hosts")
 
     settings = {
         "sandbox": {
@@ -167,6 +180,8 @@ def build(constitution: Constitution, *, policy_path: str | Path | None = None,
             },
             "network": {"allowedDomains": hosts},
         },
-        "permissions": {"deny": list(dict.fromkeys(deny_rules))},
+        # WebFetch runs in Claude Code's own process, outside the sandbox, so
+        # the network list above does not bind it. Denied outright.
+        "permissions": {"deny": list(dict.fromkeys(deny_rules)) + ["WebFetch"]},
     }
     return Fence(settings, warnings)

@@ -33,13 +33,50 @@ from pathlib import Path
 from trustgate.core.models import Action, ActionRequest, ActionType, Context
 
 TOOL = "KeyDesk"
-# Headers the agent may not set: the desk sets auth itself, and hop-by-hop
-# headers belong to this connection, not the forwarded one.
-_DROP = {"authorization", "proxy-authorization", "cookie", "host", "connection",
-         "keep-alive", "transfer-encoding", "te", "trailer", "upgrade", "content-length",
-         "x-api-key", "accept-encoding"}
+# Only these request headers go upstream. Everything else is dropped: auth
+# (the desk sets its own), hop-by-hop headers, and anything that could change
+# what the request means without the gate seeing it (X-HTTP-Method-Override).
+FORWARD_HEADERS = {"accept", "content-type", "user-agent", "if-none-match",
+                   "if-modified-since", "x-github-api-version"}
 _PASS_BACK = {"content-type", "etag", "last-modified", "link", "location", "retry-after",
               "x-ratelimit-remaining", "x-ratelimit-reset"}
+MAX_CONCURRENT = 16
+_BAD_ESCAPES = ("%2e", "%2f", "%5c", "%00")
+
+
+def path_problem(rest: str) -> str:
+    """Why a request path cannot be forwarded as decided, or "".
+
+    The URL the gate decides on must be the URL that leaves the machine. So
+    nothing a server or client might fold differently is allowed: dot
+    segments, empty segments, encoded dots or slashes, backslashes, fragments,
+    spaces and control characters.
+    """
+    path, _, query = rest.partition("?")
+    if "#" in rest or "\\" in rest:
+        return "fragments and backslashes are not allowed"
+    if any(ord(ch) < 0x21 or ord(ch) == 0x7F for ch in rest):
+        return "spaces and control characters are not allowed"
+    low = path.lower()
+    if any(e in low for e in _BAD_ESCAPES):
+        return "encoded dots, slashes or backslashes are not allowed in the path"
+    if path and any(seg in ("", ".", "..") for seg in path.split("/")):
+        return "empty, '.' and '..' path segments are not allowed"
+    return ""
+
+
+def caller_problem(headers: dict[str, str], port: int) -> str:
+    """Why this HTTP caller is refused, or "". Browsers are never served."""
+    low = {k.lower(): v for k, v in headers.items()}
+    host = low.get("host", "")
+    if host not in (f"127.0.0.1:{port}", f"localhost:{port}"):
+        # A page that rebinds a DNS name to 127.0.0.1 sends its own name here.
+        return "wrong Host header"
+    if "origin" in low or any(k.startswith("sec-fetch-") for k in low):
+        return "requests from a web page are not served"
+    if "transfer-encoding" in low:
+        return "send a Content-Length; chunked bodies are not accepted"
+    return ""
 
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -86,14 +123,20 @@ class KeyDesk:
                               "no receipt, no action")
         if len(body) > self.cfg.max_body:
             return _json(413, f"request body over {self.cfg.max_body} bytes")
+        problem = path_problem(rest)
+        if problem:
+            return _json(400, problem)
         url = route.upstream.rstrip("/") + "/" + rest
+        send = {k: v for k, v in headers.items() if k.lower() in FORWARD_HEADERS}
+        shown = "".join(f"{k}: {v}\n"
+                        for k, v in sorted(send.items(), key=lambda kv: kv[0].lower()))
         text = body.decode("utf-8", errors="replace")
         req = ActionRequest(
             surface="coding",
             action=Action(type=ActionType.network, tool=TOOL,
-                          params={"method": method, "url": url, "desk": name,
+                          params={"method": method, "url": url, "desk": name, "headers": send,
                                   "body_sha256": hashlib.sha256(body).hexdigest()},
-                          raw=f"{method} {url}\n{text}".rstrip()),
+                          raw=f"{method} {url}\n{shown}{text}".rstrip()),
             context=Context(),
         )
         req.principal.id = "keydesk:127.0.0.1"
@@ -115,16 +158,20 @@ class KeyDesk:
                      "tree_size": int(receipt["tree_size"])}
 
         try:
-            token = Path(route.token_file).read_text(encoding="utf-8").strip()
+            token_path = Path(route.token_file)
+            if token_path.stat().st_mode & 0o077:
+                raise PermissionError("readable by other users")
+            token = token_path.read_text(encoding="utf-8").strip()
         except OSError as exc:
             self.room.ledger.write_effect(rid, name, method, url, 0,
-                                          error=f"token file unreadable: {type(exc).__name__}",
-                                          witnessed=witnessed)
-            return _json(500, "the key desk cannot read its token for this route")
-        send = {k: v for k, v in headers.items() if k.lower() not in _DROP}
+                                          error=f"token file unusable: {type(exc).__name__}: "
+                                                f"{exc.strerror or exc}", witnessed=witnessed)
+            return _json(500, "the key desk cannot use its token for this route")
         send[route.header] = route.prefix + token
         status, got, data, error = self.forward(method, url, send, body, self.cfg.timeout)
-        echoed = bool(token) and token.encode() in data
+        back = {k: v for k, v in got.items() if k.lower() in _PASS_BACK}
+        echoed = bool(token) and (token.encode() in data
+                                  or any(token in str(v) for v in back.values()))
         if echoed:
             error = error or "response withheld from the agent: it contained the token"
         self.room.ledger.write_effect(
@@ -138,37 +185,57 @@ class KeyDesk:
             return _json(502, "the upstream's answer contained the token, so it was withheld")
         if status == 0:
             return _json(502, "the upstream did not answer")
-        back = {k: v for k, v in got.items() if k.lower() in _PASS_BACK}
         return status, back, data
 
 
 def make_server(desk: KeyDesk, port: int) -> ThreadingHTTPServer:
     """An HTTP server on 127.0.0.1 only. Never bind another address."""
+    slots = threading.BoundedSemaphore(MAX_CONCURRENT)
 
     class Handler(BaseHTTPRequestHandler):
         server_version = "TrustGate-KeyDesk"
+        timeout = 10  # a client that sends slowly is dropped, not waited for
 
         def _any(self):
+            if not slots.acquire(blocking=False):
+                self._send(*_json(503, "the key desk is busy"))
+                return
+            try:
+                self._serve()
+            finally:
+                slots.release()
+
+        def _serve(self):
+            problem = caller_problem(dict(self.headers.items()), self.server.server_address[1])
+            if problem:
+                self._send(*_json(403 if "Host" in problem or "page" in problem else 411,
+                                  problem))
+                return
             try:
                 length = int(self.headers.get("Content-Length") or 0)
             except ValueError:
                 length = -1
             if length < 0 or length > desk.cfg.max_body:
-                status, headers, data = _json(413, "request body too large")
-            else:
-                body = self.rfile.read(length) if length else b""
-                status, headers, data = desk.handle(self.command, self.path,
-                                                    dict(self.headers.items()), body)
+                self._send(*_json(413, "request body too large"))
+                return
+            body = self.rfile.read(length) if length else b""
+            self._send(*desk.handle(self.command, self.path, dict(self.headers.items()), body))
+
+        def _send(self, status, headers, data):
             self.send_response(status)
             for k, v in headers.items():
                 self.send_header(k, v)
             self.send_header("Content-Length", str(len(data)))
+            self.send_header("Connection", "close")
             self.end_headers()
             self.wfile.write(data)
+            self.close_connection = True
 
         do_GET = do_POST = do_PUT = do_PATCH = do_DELETE = _any
 
         def log_message(self, *args):  # the ledger is the log
             pass
 
-    return ThreadingHTTPServer(("127.0.0.1", port), Handler)
+    server = ThreadingHTTPServer(("127.0.0.1", port), Handler)
+    server.daemon_threads = True
+    return server
