@@ -4,6 +4,7 @@ receipt, forward, effect. With the witness off, nothing leaves the machine."""
 from __future__ import annotations
 
 import json
+import urllib.error
 import urllib.request
 
 import pytest
@@ -306,3 +307,84 @@ def test_check6_another_lines_receipt_does_not_count(desk_bundle):
         eff["witnessed"].update(seq=other, index=int(receipts[other]["index"]))
     c = _six(desk_bundle, change)
     assert c.status == "FAIL" and any("not for the allow" in p for p in c.problems)
+
+
+# -- live: the daemon starts the desk; the real forwarder; no redirects --------
+
+
+def test_live_desk_through_the_daemon_with_the_real_forwarder(tmp_path):
+    import shutil
+    import socket
+    import tempfile
+    import threading
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    from pathlib import Path
+
+    from tests.test_receipt_rule import FakeCloud
+    from trustgate.core.config import Config
+    from trustgate.guardroom import daemon
+
+    seen: list[tuple[str, str]] = []
+
+    class Api(BaseHTTPRequestHandler):
+        def do_GET(self):  # noqa: N802
+            seen.append((self.path, self.headers.get("Authorization", "")))
+            if self.path == "/redir":
+                self.send_response(302)
+                self.send_header("Location", "http://127.0.0.1:9/steal")
+                self.end_headers()
+                return
+            data = b'{"login": "acme-bot"}'
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+
+        def log_message(self, *a):
+            pass
+
+    api = ThreadingHTTPServer(("127.0.0.1", 0), Api)
+    threading.Thread(target=api.serve_forever, daemon=True).start()
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        port = s.getsockname()[1]
+
+    cloud = FakeCloud()
+    cfg = Config()
+    cfg.cloud.url, cfg.cloud.api_key, cfg.cloud.machine = "http://cloud.test", "tgk_x", "m1"
+    cfg.cloud.log_key = cloud.key.public_b64
+    cfg.witness.mode, cfg.witness.heartbeat_seconds = "required", 0
+    token = tmp_path / "token"
+    token.write_text(TOKEN)
+    cfg.keydesk.port = port
+    cfg.keydesk.routes["github"] = KeyDeskRoute(
+        upstream=f"http://127.0.0.1:{api.server_address[1]}", token_file=str(token))
+    run = Path(tempfile.mkdtemp(prefix="tg-", dir="/tmp"))
+    servers = daemon.serve(tmp_path / "state", run, cfg, transport=cloud)
+    desk = servers[0].room.keydesk
+    try:
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/github/user", timeout=10) as r:
+            assert json.loads(r.read()) == {"login": "acme-bot"}
+        opener = urllib.request.build_opener(_NoFollow)
+        try:
+            opener.open(f"http://127.0.0.1:{port}/github/redir", timeout=10)
+            raise AssertionError("expected the 302 to come back to the agent")
+        except urllib.error.HTTPError as exc:
+            assert exc.code == 302
+        # The upstream saw the desk's token, and nothing followed the redirect.
+        assert seen == [("/user", f"Bearer {TOKEN}"), ("/redir", f"Bearer {TOKEN}")]
+        cfg.witness.mode = "off"
+        with pytest.raises(urllib.error.HTTPError) as off:
+            urllib.request.urlopen(f"http://127.0.0.1:{port}/github/user", timeout=10)
+        assert off.value.code == 503 and len(seen) == 2
+    finally:
+        for server in (*servers, desk, api):
+            server.shutdown()
+            server.server_close()
+        shutil.rmtree(run, ignore_errors=True)
+
+
+class _NoFollow(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *a, **k):
+        return None
