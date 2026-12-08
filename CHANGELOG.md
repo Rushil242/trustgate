@@ -36,11 +36,14 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   to a witnessed allow.
   It also withholds an answer that sends the token back encoded (base64 at
   any offset, hex, URL or JSON escaping).
-- **Starter policy**: `no-remote-pipe-to-shell` no longer blocks a download fed
-  to a fixed inline program (`curl ... | python3 -c "import json..."`,
-  `| python3 -m json.tool`, `| node -e ...`). It still blocks a download that
-  is run, including inline code that calls exec, eval, system and the like on
-  it. The previous starter's digest stays trusted.
+- **Starter policy**: `no-remote-pipe-to-shell` now looks at every stage of a
+  pipeline and through wrappers (`| cat | python3`, `| env bash`, `| xargs`),
+  which it used to miss. It still blocks every shell and interpreter fed a
+  download, with two narrow exceptions that only read it as data:
+  `python -m json.tool`, and `python -c` with one quoted program that names
+  nothing able to run code. Downloading to a file and then running that file
+  is a different shape that no text rule covers well; the fence is the answer.
+  The previous starter's digest stays trusted.
 - **Heads** (`trustgate fetch-head`, `verify-bundle --head`): the Cloud's
   signed word on a machine's last line. A bundle with lines cut from its end,
   or a rewritten tail, now fails check 3 instead of passing.

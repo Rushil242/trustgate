@@ -89,13 +89,14 @@ principles:
     match:
       action_type: [shell]
       any_pattern:
-        # `| sh`, `| /bin/sh`, `| sudo -E bash -s`, and other interpreters.
-        - "\\b(curl|wget)\\b.*\\|\\s*(sudo\\s+(-\\S+\\s+)*)?(\\S*/)?(ba|z|k|fi|da)?sh\\b"
-        # An interpreter given its program inline (-c, -e) or a module (-m) reads the
-        # download as data, as in `curl ... | python3 -c "import json..."`: not this
-        # rule, unless that inline program runs its input (the pattern after).
-        - "\\b(curl|wget)\\b[^|]*\\|\\s*(sudo\\s+(-\\S+\\s+)*)?(\\S*/)?(python[0-9.]*|perl|ruby|node)\\b(?!(\\s+-[A-Za-z]+)*\\s+-[cem]\\b)"
-        - "\\b(curl|wget)\\b[^|]*\\|\\s*(sudo\\s+(-\\S+\\s+)*)?(\\S*/)?(python[0-9.]*|perl|ruby|node)\\b[\\s\\S]*\\b(exec|eval|compile|run_path|run_module|Function|system|popen)\\s*\\("
+        # A download piped into a shell or an interpreter, at any later stage of the
+        # pipeline and behind wrappers such as env, command, sudo or xargs.
+        - "\\b(curl|wget)\\b[\\s\\S]*\\|\\s*((sudo|env|command|nice|nohup|exec|xargs|time|stdbuf)(\\s+-\\S+)*\\s+|\\w+=\\S*\\s+)*(\\S*/)?(ba|z|k|fi|da)?sh\\b"
+        # Two narrow forms only read the download as data and pass: `python -m
+        # json.tool`, and `python -c` with one quoted program that names nothing able
+        # to run code (no exec, eval, subprocess, os, pickle, code, open, dunders...).
+        # Everything else, including perl -e, ruby -e and node -e, stays blocked.
+        - "\\b(curl|wget)\\b[\\s\\S]*\\|\\s*((sudo|env|command|nice|nohup|exec|xargs|time|stdbuf)(\\s+-\\S+)*\\s+|\\w+=\\S*\\s+)*(\\S*/)?(python[0-9.]*|perl|ruby|node|php|lua)\\b(?!(\\s+-[IsSEuBq]+)*\\s+(-m\\s+json\\.tool\\b|-c\\s+(\\\"(?![^\\\"]*(exec|eval|compile|system|popen|spawn|subprocess|pickle|marshal|shelve|\\bcode\\b|breakpoint|pdb|getattr|setattr|delattr|__|importlib|import_module|runpy|open\\s*\\(|ctypes|\\bos\\b|pty|socket|input\\s*\\(|globals|locals|vars\\s*\\(|\\bsh\\b|bash))[^\\\"]*\\\"|'(?![^']*(exec|eval|compile|system|popen|spawn|subprocess|pickle|marshal|shelve|\\bcode\\b|breakpoint|pdb|getattr|setattr|delattr|__|importlib|import_module|runpy|open\\s*\\(|ctypes|\\bos\\b|pty|socket|input\\s*\\(|globals|locals|vars\\s*\\(|\\bsh\\b|bash))[^']*')(?=\\s|$|[|;&)>])))"
         # No pipe at all: the most common installer forms.
         - "\\b(ba|z|k|da)?sh\\s+-c\\s+[\"']?\\$\\(\\s*(curl|wget)\\b"
         - "\\b(ba|z|k|da)?sh\\s+<\\(\\s*(curl|wget)\\b"
