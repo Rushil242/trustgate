@@ -263,3 +263,41 @@ def test_check6_an_allow_with_no_effect_is_not_proven(desk_bundle):
         entries.remove(_first(entries, "effect"))
     c = _six(desk_bundle, change)
     assert c.status == "NOT PROVEN" and any("no effect was recorded" in p for p in c.problems)
+
+
+def test_the_desk_checks_the_receipt_itself_even_if_the_gate_lets_it_through(tmp_path):
+    desk, room, cloud, up = _desk(tmp_path)
+    cloud.withhold = True
+    room.syncer.gate = lambda *a, **k: None  # a gate with a bug
+    status, _, body = desk.handle("GET", "/github/user", {}, b"")
+    assert status == 403 and b"no witness receipt" in body
+    assert up.calls == []
+
+
+def test_a_token_in_the_url_is_not_written_to_the_log(tmp_path):
+    desk, room, _, up = _desk(tmp_path)
+    leaked = "ghp_" + "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8"
+    desk.handle("GET", f"/github/user?access_token={leaked}", {}, b"")
+    assert leaked not in room.ledger.path.read_text()
+
+
+def test_check6_an_effect_before_its_decision_fails(desk_bundle):
+    def change(entries, files):
+        eff = _first(entries, "effect")
+        d = next(e for e in entries if e.get("request_id") == eff["request_id"]
+                 and e.get("kind", "decision") == "decision")
+        d["seq"] = eff["seq"] + 1
+    c = _six(desk_bundle, change)
+    assert c.status == "FAIL" and any("no key desk decision before it" in p for p in c.problems)
+
+
+def test_check6_another_lines_receipt_does_not_count(desk_bundle):
+    from trustgate.core import verify_bundle as vb
+
+    def change(entries, files):
+        eff = _first(entries, "effect")
+        receipts = {int(r["seq"]): r for r in vb._lines(files["receipts.jsonl"])}
+        other = next(s for s in receipts if s != eff["witnessed"]["seq"] and s < eff["seq"])
+        eff["witnessed"].update(seq=other, index=int(receipts[other]["index"]))
+    c = _six(desk_bundle, change)
+    assert c.status == "FAIL" and any("not for the allow" in p for p in c.problems)
