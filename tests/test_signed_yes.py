@@ -499,3 +499,86 @@ def test_an_approval_carrying_another_card_s_signature_fails(tmp_path, people):
     report = vb.verify(_bundle(room, tmp_path)[0], machine_keys=_bundle(room, tmp_path, "f")[1])
     five = next(c for c in report.checks if c.number == 5)
     assert five.status == vb.FAIL and "another card" in vb.to_text(report)
+
+
+# -- adaptive attacks (experiment 5) ------------------------------------------------
+
+
+def test_a_long_action_cannot_hide_its_end_on_the_card(tmp_path, people):
+    room = room_with(tmp_path, people, timeout=1)
+    command = "echo " + "build-step-ok " * 400 + "; terraform destroy -auto-approve"
+    t, out, item = decide_async(room, command)
+    card = item["card"]
+    assert "terraform destroy -auto-approve" in card["action"]
+    assert card["action_chars"] == len(command) and card["hidden_chars"] > 0
+    assert "characters not shown" in card["action"]
+    assert sy.card_digest(card) == item["card_digest"]
+    resolve(room, item, outcome="denied", name="t")
+    t.join(10)
+
+
+def _rewrite_question(room, rid, change):
+    """What root can do with the machine key: rewrite the question and re-sign."""
+    from trustgate.core.audit import compute_hash, hashed_body
+
+    lines = [json.loads(x) for x in room.ledger.path.read_text().splitlines()]
+    prev = ""
+    for e in lines:
+        if e.get("request_id") == rid and e.get("effect") == "escalate":
+            change(e)
+        e["prev_hash"] = prev
+        e.pop("sig", None)
+        e["entry_hash"] = compute_hash(hashed_body(e), prev)
+        if e.get("key_id"):
+            e["sig"] = room.ledger.signer.sign(e["entry_hash"])
+        prev = e["entry_hash"]
+    room.ledger.path.write_text("".join(json.dumps(e, sort_keys=True) + "\n" for e in lines))
+
+
+def _check(room, tmp_path, number):
+    from trustgate.core import verify_bundle as vb
+
+    path, keys = _bundle(room, tmp_path)
+    report = vb.verify(path, machine_keys=keys)
+    by = {c.number: c for c in report.checks}
+    return by[1].status, by[number].status, vb.to_text(report)
+
+
+def test_stripping_the_card_from_the_question_fails_check_five(tmp_path, people):
+    from trustgate.core import verify_bundle as vb
+    from trustgate.core.models import Approver, Outcome
+
+    room = room_with(tmp_path, people, timeout=0.3)
+    t, out, item = decide_async(room, "terraform destroy")
+    t.join(10)
+    room.ledger.write_resolution(request_id=item["request_id"], outcome=Outcome.approved,
+                                 approver=Approver(id="priya", method="console"), gated=True)
+
+    def strip(e):
+        e.pop("card")
+        e.pop("card_digest")
+    _rewrite_question(room, item["request_id"], strip)
+    one, five, text = _check(room, tmp_path, 5)
+    assert one == vb.PASS  # root re-signed every line: signatures alone cannot tell
+    assert five == vb.FAIL and "carries no card" in text
+
+
+def test_a_weakened_card_fails_check_five_even_with_a_real_signature(tmp_path, people):
+    from trustgate.core import verify_bundle as vb
+    from trustgate.core.models import Approver, Outcome
+
+    room = room_with(tmp_path, people, timeout=5)
+    t, out, item = decide_async(room, "dropdb customers")
+    weak = {**item["card"], "need": 1}
+    one = people["arjun"].approve(sy.card_digest(weak), "arjun")  # he signs what he is shown
+
+    def weaken(e):
+        e["card"], e["card_digest"] = weak, sy.card_digest(weak)
+    # Root writes the approval inside the card's time, then rewrites the question.
+    room.ledger.write_resolution(request_id=item["request_id"], outcome=Outcome.approved,
+                                 approver=Approver(id="arjun", method="console"), gated=True,
+                                 approval={"card_digest": sy.card_digest(weak), "yes": [one]})
+    t.join(10)
+    _rewrite_question(room, item["request_id"], weaken)
+    _, five, text = _check(room, tmp_path, 5)
+    assert five == vb.FAIL and "the card's need is 1, the policy asks for 2" in text

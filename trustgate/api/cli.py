@@ -847,6 +847,10 @@ def cmd_sign_card(args: argparse.Namespace) -> int:
         print(f"  {label:<12} {card.get(key)}")
     print(f"  {'expires':<12} in {left} s" if left > 0 else "  expires      ALREADY EXPIRED")
     print(f"  {'needs':<12} {card.get('need')} of {', '.join(card.get('approvers') or [])}\n")
+    if card.get("hidden_chars"):
+        print(f"WARNING: this action is {card.get('action_chars')} characters long and the "
+              f"card hides {card['hidden_chars']} in the middle. Read the whole action "
+              "before you sign; the signature covers all of it.\n")
     if args.name not in (card.get("approvers") or []):
         print(f"error: {args.name} may not approve this card", file=sys.stderr)
         return EXIT_DENIED

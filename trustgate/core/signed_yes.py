@@ -33,7 +33,10 @@ CARD_TYPE = "trustgate.effect-card"
 ED25519_CONTEXT = b"trustgate signed yes v1\n"
 """Prefixed to the card hash before an ed25519 signature, so the key never
 signs bytes that could mean something else."""
-MAX_SUMMARY = 400
+MAX_SUMMARY = 4000
+"""Longest action a card shows whole. A longer one shows its start and its end
+and says how much is hidden, so a harmless start cannot hide the real action
+at the end (exp5-7)."""
 
 
 # -- the card ------------------------------------------------------------------------
@@ -79,7 +82,7 @@ def build_card(*, machine: str, request_id: str, tool: str, summary: str, action
         "machine": machine,
         "request_id": request_id,
         "tool": tool,
-        "action": summary[:MAX_SUMMARY],
+        **_shown(summary),
         "action_digest": action_digest,
         "rules": sorted(rules),
         "policy_digest": policy_digest,
@@ -88,6 +91,33 @@ def build_card(*, machine: str, request_id: str, tool: str, summary: str, action
         "approvers": sorted(approvers),
         "need": int(need),
     }
+
+
+def _shown(summary: str) -> dict:
+    if len(summary) <= MAX_SUMMARY:
+        return {"action": summary}
+    half = MAX_SUMMARY // 2
+    hidden = len(summary) - 2 * half
+    return {"action": f"{summary[:half]}\n[... {hidden} characters not shown ...]\n"
+                      f"{summary[-half:]}",
+            "action_chars": len(summary), "hidden_chars": hidden}
+
+
+def card_matches(card: dict, ask: dict, needed: tuple[list[str], int]) -> list[str]:
+    """Why this card is not the one the gate would have made for `ask`, if it is not.
+
+    The verifier's own rebuild of everything on the card except the clock and
+    the text: someone holding the machine key could otherwise rewrite the
+    question with a weaker card (need 1 instead of 2, a wider list of people,
+    another action) and get a real person to sign that (exp5-10).
+    """
+    allowed, need = needed
+    want = {"request_id": ask.get("request_id"), "action_digest": ask.get("action_digest"),
+            "policy_digest": ask.get("policy_digest"), "approvers": sorted(allowed),
+            "need": need, "rules": sorted(str(r.get("rule_id", ""))
+                                          for r in ask.get("reasons") or [])}
+    return [f"the card's {k} is {card.get(k)!r}, the policy asks for {v!r}"
+            for k, v in want.items() if card.get(k) != v]
 
 
 # -- one signature ---------------------------------------------------------------------
@@ -255,17 +285,36 @@ def check_approvals(entries, files, report, Check):
             c.unproven(f"approval of {rid}, whose question is not in this bundle")
             continue
         card = ask.get("card")
-        if not card:
-            unsigned += 1
-            continue
-        approval = r.get("approval") or {}
-        policy = files.get("policies/" + str(card.get("policy_digest", ""))
+        # The policy the question was decided under, not the one the card names:
+        # a rewritten question must not get to pick its own rules.
+        policy = files.get("policies/" + str(ask.get("policy_digest", ""))
                            .removeprefix("sha256:") + ".yaml")
         if policy is None:
-            c.unproven(f"approval of {rid}: its policy is not in the bundle, so the "
-                       "approvers' keys are unknown")
+            if card:
+                c.unproven(f"approval of {rid}: its policy is not in the bundle, so the "
+                           "approvers' keys are unknown")
+            else:
+                unsigned += 1
             continue
-        approvers = Constitution.from_yaml(policy.decode("utf-8")).approvers
+        constitution = Constitution.from_yaml(policy.decode("utf-8"))
+        needed = requirement(constitution, ask.get("reasons") or [])
+        if not card:
+            if needed is not None:
+                c.fail(f"approval of {rid}: the policy asks for a signed yes, but the "
+                       "question carries no card (removed?) and the approval no signature")
+            else:
+                unsigned += 1
+            continue
+        if needed is None:
+            c.fail(f"approval of {rid}: the question carries a card, but its policy lists "
+                   "no approvers")
+            continue
+        mismatch = card_matches(card, ask, needed)
+        if mismatch:
+            c.fail(f"approval of {rid}: " + "; ".join(mismatch))
+            continue
+        approval = r.get("approval") or {}
+        approvers = constitution.approvers
         at_ms = r.get("ts_ms") or int(entry_time(r) * 1000)
         verdict = check_approval(card, str(ask.get("card_digest", "")),
                                  list(approval.get("yes") or []), approvers, int(at_ms))
@@ -281,6 +330,6 @@ def check_approvals(entries, files, report, Check):
                                      "key_id": s["key_id"], "when": at_ms})
     c.summary = f"{signed} signed approvals verified"
     if unsigned:
-        c.unproven(f"{unsigned} approvals carry no signed yes: the policy then listed no "
-                   "approvers, so only a name was recorded")
+        c.unproven(f"{unsigned} approvals carry no signed yes, only a name (their policy "
+                   "listed no approvers, or is not in the bundle)")
     return c
