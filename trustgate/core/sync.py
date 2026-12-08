@@ -160,6 +160,11 @@ def push(
             # The machine's own signing key, so the Cloud can check that every
             # signed line really came from this machine.
             payload["public_key"] = public_key
+        previous = last_checkpoint(ledger) if log_key else ""
+        if previous:
+            # Ask for the consistency proof in the same reply (one round trip,
+            # not two). It is checked below exactly as if fetched on its own.
+            payload["since_size"] = cp.Checkpoint.parse(cp.split_note(previous)[0]).size
         status, body = transport("POST", endpoint, payload, headers, timeout)
 
         if status == 200:
@@ -243,7 +248,10 @@ def take_receipts(ledger, body, batch, machine, url, headers, timeout, transport
         old = cp.open_checkpoint(previous, {log_name: public}, need={log_name})
         new = verified.checkpoint
         proof: list[str] = []
-        if new.size > old.size:
+        sent = body.get("consistency") or {}
+        if new.size > old.size and sent.get("old") == old.size and sent.get("new") == new.size:
+            proof = [str(p) for p in sent.get("proof", [])]
+        elif new.size > old.size:
             status, reply = transport(
                 "GET", f"{url.rstrip('/')}/v1/log/consistency?old={old.size}&new={new.size}",
                 None, headers, timeout)

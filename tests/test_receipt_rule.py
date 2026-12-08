@@ -31,6 +31,9 @@ class FakeCloud:
         self.held: dict[int, str] = {}  # seq -> entry_hash, one machine
         self.down = False
         self.withhold = False  # accept new lines but give no receipts for them
+        self.inline = False  # send the consistency proof in the ingest reply
+        self.lie = False  # with inline: send a proof that does not hold
+        self.gets = 0  # separate consistency-proof requests
 
     def note(self):
         body = cp.Checkpoint(f"{NAME}/t_test", len(self.leaves), merkle.root(self.leaves)).body()
@@ -54,6 +57,7 @@ class FakeCloud:
         if "/v1/escalations/" in parsed.path:
             return 404, {"detail": "no answer in the Cloud"}
         if parsed.path.endswith("/v1/log/consistency"):
+            self.gets += 1
             q = {k: int(v[0]) for k, v in parse_qs(parsed.query).items()}
             return 200, {"proof": b64(merkle.consistency_proof(self.leaves[:q["new"]], q["old"]))}
         new = []
@@ -73,11 +77,18 @@ class FakeCloud:
             new.append((seq, len(self.leaves) - 1))
         tree = merkle.Tree(list(self.leaves))
         last = max(self.held)
-        return 200, {"accepted": len(new), "last_seq": last, "last_hash": self.held[last],
-                     "checkpoint": self.note(),
-                     "receipts": [] if self.withhold else [
-                         {"seq": s, "index": i, "proof": b64(tree.inclusion_proof(i))}
-                         for s, i in new]}
+        reply = {"accepted": len(new), "last_seq": last, "last_hash": self.held[last],
+                 "checkpoint": self.note(),
+                 "receipts": [] if self.withhold else [
+                     {"seq": s, "index": i, "proof": b64(tree.inclusion_proof(i))}
+                     for s, i in new]}
+        since = int(payload.get("since_size", 0))
+        if self.inline and 0 < since < len(self.leaves):
+            proof = merkle.consistency_proof(self.leaves, since)
+            if self.lie:
+                proof = [bytes(32)] * max(len(proof), 1)
+            reply["consistency"] = {"old": since, "new": len(self.leaves), "proof": b64(proof)}
+        return 200, reply
 
 
 def _room(tmp_path, mode="required", cloud=None, log_key=True, **witness):
@@ -134,6 +145,34 @@ def test_a_forked_cloud_stops_all_allows(tmp_path):
     cloud.fork()
     permission, reason = _decide(room, "ls")
     assert permission == "deny" and "rewritten or forked" in reason
+
+
+def test_one_round_trip_when_the_cloud_sends_the_proof_with_the_receipts(tmp_path):
+    room, cloud = _room(tmp_path)
+    cloud.inline = True
+    for command in ("npm test", "ls", "git status"):
+        assert _decide(room, command)[0] == "allow"
+    assert cloud.gets == 0
+    assert sync.consistency_path(room.ledger).read_text().count("\n") >= 2
+
+
+def test_a_wrong_proof_in_the_reply_is_caught_like_a_fetched_one(tmp_path):
+    room, cloud = _room(tmp_path)
+    cloud.inline = True
+    assert _decide(room, "npm test")[0] == "allow"
+    cloud.lie = True
+    permission, reason = _decide(room, "ls")
+    assert permission == "deny" and "receipt" in reason
+
+
+def test_a_forked_cloud_is_caught_with_the_proof_in_the_reply(tmp_path):
+    room, cloud = _room(tmp_path)
+    cloud.inline = True
+    assert _decide(room, "npm test")[0] == "allow"
+    cloud.fork()
+    permission, reason = _decide(room, "ls")
+    assert permission == "deny" and "rewritten or forked" in reason
+    assert cloud.gets == 0
 
 
 def test_blocks_do_not_need_the_cloud(tmp_path):
