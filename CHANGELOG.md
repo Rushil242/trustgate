@@ -35,7 +35,8 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   real token and leaves an `effect` line. Verifier check 6 ties every effect
   to a witnessed allow.
   It also withholds an answer that sends the token back encoded (base64 at
-  any offset, hex, URL or JSON escaping).
+  any offset or across lines, hex, URL, JSON or HTML escaping), withholds
+  compressed answers it cannot check, and refuses tokens under 16 characters.
 - **Starter policy**: `no-remote-pipe-to-shell` now looks at every stage of a
   pipeline and through wrappers (`| cat | python3`, `| env bash`, `| xargs`),
   which it used to miss. It still blocks every shell and interpreter fed a

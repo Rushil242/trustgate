@@ -24,7 +24,9 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import html
 import json
+import re
 import threading
 import urllib.error
 import urllib.parse
@@ -164,17 +166,27 @@ class KeyDesk:
             if token_path.stat().st_mode & 0o077:
                 raise PermissionError("readable by other users")
             token = token_path.read_text(encoding="utf-8").strip()
-        except OSError as exc:
+            if len(token) < MIN_TOKEN:
+                raise ValueError(f"shorter than {MIN_TOKEN} characters, so an echo of it "
+                                 "could not be found reliably")
+        except (OSError, ValueError) as exc:
             self.room.ledger.write_effect(rid, name, method, url, 0,
                                           error=f"token file unusable: {type(exc).__name__}: "
-                                                f"{exc.strerror or exc}", witnessed=witnessed)
+                                                f"{getattr(exc, 'strerror', None) or exc}",
+                                          witnessed=witnessed)
             return _json(500, "the key desk cannot use its token for this route")
         send[route.header] = route.prefix + token
         status, got, data, error = self.forward(method, url, send, body, self.cfg.timeout)
         back = {k: v for k, v in got.items() if k.lower() in _PASS_BACK}
-        echoed = contains_token(token, data) or any(
+        encoding = next((str(v).strip().lower() for k, v in got.items()
+                         if k.lower() == "content-encoding"), "")
+        packed = encoding not in ("", "identity")
+        echoed = packed or contains_token(token, data) or any(
             contains_token(token, str(v).encode()) for v in back.values())
-        if echoed:
+        if packed:
+            error = error or (f"response withheld from the agent: it is {encoding}-encoded, "
+                              "so the desk cannot check it for the token")
+        elif echoed:
             error = error or "response withheld from the agent: it contained the token"
         self.room.ledger.write_effect(
             rid, name, method, url, status,
@@ -184,24 +196,28 @@ class KeyDesk:
         threading.Thread(target=self.room.syncer.push_now, daemon=True).start()
         if echoed:
             # An upstream that echoes the token back would hand it to the agent.
-            return _json(502, "the upstream's answer contained the token, so it was withheld")
+            return _json(502, "the upstream's answer contained the token or could not be "
+                              "checked for it, so it was withheld")
         if status == 0:
             return _json(502, "the upstream did not answer")
         return status, back, data
 
 
+MIN_TOKEN = 16  # shorter tokens cannot be told apart from ordinary text in an answer
+_JSON_ESCAPE = re.compile(rb"\\u([0-9a-fA-F]{4})")
+
+
 def token_forms(token: str) -> list[bytes]:
-    """The ways an upstream might send the token back: as is, URL-encoded, JSON-escaped,
-    hex, and base64 (standard and URL-safe) at any byte offset inside a longer value.
+    """The ways an upstream might send the token back: as is, hex, and base64 (standard
+    and URL-safe) at any byte offset inside a longer value.
 
     For base64 the token is encoded behind 0, 1 and 2 filler bytes, and only the middle
     characters that depend on the token alone are kept, so a token in the middle of an
-    encoded blob (for example a Basic header) still matches. Lowercase forms are compared
-    against a lowercased body, so hex in either case matches.
+    encoded blob (for example a Basic header) still matches. URL, JSON and HTML escaping
+    are undone on the answer instead (see `_views`), which covers every escaping style.
     """
     raw = token.encode()
-    forms = {raw, urllib.parse.quote(token, safe="").encode(),
-             json.dumps(token)[1:-1].encode(), raw.hex().encode()}
+    forms = {raw, raw.hex().encode()}
     for enc in (base64.b64encode, base64.urlsafe_b64encode):
         for pad in range(3):
             out = enc(b"\0" * pad + raw).rstrip(b"=")
@@ -211,13 +227,31 @@ def token_forms(token: str) -> list[bytes]:
     return sorted(f for f in forms if f)
 
 
+def _views(data: bytes) -> list[bytes]:
+    """The answer as is, and with each common escaping undone: line breaks removed
+    (MIME or PEM base64), percent escapes in any case and `+` for space, JSON `\\/`
+    and `\\uXXXX`, and HTML entities. Each view is also compared in lower case."""
+    flat = data.replace(b"\r", b"").replace(b"\n", b"")
+    views = {data, flat}
+    for v in (data, flat):
+        views.add(urllib.parse.unquote_to_bytes(v))
+        views.add(urllib.parse.unquote_plus(v.decode("latin-1")).encode("latin-1"))
+        unjson = _JSON_ESCAPE.sub(lambda m: chr(int(m.group(1), 16)).encode("utf-8"),
+                                  v.replace(b"\\/", b"/"))
+        views.add(unjson)
+        views.add(html.unescape(unjson.decode("latin-1")).encode("latin-1", "replace"))
+    return list(views)
+
+
 def contains_token(token: str, data: bytes) -> bool:
     if not token:
         return False
-    low = data.lower()
-    for form in token_forms(token):
-        if form in data or (form.isascii() and form.lower() == form and form in low):
-            return True
+    forms = token_forms(token)
+    for view in _views(data):
+        low = view.lower()
+        for form in forms:
+            if form in view or form.lower() in low:
+                return True
     return False
 
 

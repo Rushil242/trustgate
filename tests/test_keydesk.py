@@ -540,3 +540,45 @@ def test_an_ordinary_answer_is_not_mistaken_for_an_echo(tmp_path):
     body = json.dumps({"login": "octo", "id": 1, "blob": base64.b64encode(b"x" * 300).decode()})
     desk, _, _, _ = _desk(tmp_path, upstream=Upstream(body=body.encode()))
     assert desk.handle("GET", "/github/user", {}, b"")[0] == 200
+
+
+SPECIAL = "AKIAab/c+d=ef/0123456789+xyz=="  # AWS-style: has / + =
+
+
+@pytest.mark.parametrize("name,encode", [
+    ("quote default safe", lambda t: urllib.parse.quote(t).encode()),
+    ("quote_plus", lambda t: urllib.parse.quote_plus(t).encode()),
+    ("lowercase percent", lambda t: urllib.parse.quote(t, safe="").lower().encode()),
+    ("json slash escape", lambda t: json.dumps({"k": t}).replace("/", "\\/").encode()),
+    ("json unicode escape", lambda t: ('{"k": "' + "".join(f"\\u{ord(c):04x}" for c in t)
+                                       + '"}').encode()),
+    ("html entities", lambda t: t.replace("+", "&#43;").replace("/", "&#x2f;").encode()),
+    ("mime base64 lines", lambda t: base64.encodebytes(b"x" * 50 + t.encode() * 3)),
+])
+def test_an_escaped_echo_of_a_token_with_special_characters_is_withheld(
+        tmp_path, name, encode):
+    desk, room, _, _ = _desk(tmp_path, upstream=EncodedEcho(lambda _t: encode(SPECIAL)))
+    (tmp_path / "github.token").write_text(SPECIAL + "\n")
+    assert desk.handle("GET", "/github/user", {}, b"")[0] == 502, name
+
+
+def test_a_compressed_answer_is_withheld_because_it_cannot_be_checked(tmp_path):
+    import gzip
+
+    class Gzipped(Upstream):
+        def __call__(self, method, url, headers, body, timeout):
+            return 200, {"Content-Encoding": "gzip"}, gzip.compress(TOKEN.encode()), ""
+
+    desk, room, _, _ = _desk(tmp_path, upstream=Gzipped())
+    assert desk.handle("GET", "/github/user", {}, b"")[0] == 502
+    effect = next(e for e in _lines(room) if e.get("kind") == "effect")
+    assert "gzip-encoded" in effect["error"]
+
+
+def test_a_token_too_short_to_check_is_refused(tmp_path):
+    desk, room, _, up = _desk(tmp_path)
+    (tmp_path / "github.token").write_text("ab12\n")
+    assert desk.handle("GET", "/github/user", {}, b"")[0] == 500
+    assert up.calls == []
+    effect = next(e for e in _lines(room) if e.get("kind") == "effect")
+    assert "shorter than 16" in effect["error"]
