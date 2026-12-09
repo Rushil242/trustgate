@@ -37,6 +37,13 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   It also withholds an answer that sends the token back encoded (base64 at
   any offset or across lines, hex, URL, JSON or HTML escaping), withholds
   compressed answers it cannot check, and refuses tokens under 16 characters.
+- `ssh -i KEY`, `scp -i KEY` and `sftp -i KEY` no longer count as reading a
+  secret when the key is used only as the login key. Any other mention of the
+  key in the same command (cat, a copy, an upload, a redirect, a glob, a sweep by
+  tar or cp, a shell function named ssh, an exported variable) still blocks, as
+  do ssh options that run or load a local program (-F, -I, scp/sftp -S, -D,
+  sftp -b, and every -o setting outside a short safe list). rsync is not covered:
+  its -i is not a key.
 - Card-number redaction no longer fires on a run of digits inside a UUID or hex
   id. About 1 random UUID in 300 was being redacted as a card, which left an
   honest request out of the evidence bundle.

@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import os
 import re
+import shlex
 import sys
 from pathlib import Path
 
@@ -39,6 +40,7 @@ from trustgate.core.models import (
     effect_to_verdict,
 )
 from trustgate.core.normalize import (
+    _OPERATORS,
     PATH_PARAM_KEYS,
     extract_paths,
     glob_could_match,
@@ -255,6 +257,185 @@ def protected_tokens(command: str) -> list[str]:
     return hits
 
 
+# SSH clients whose `-i` takes a login key. They use the key to sign a login;
+# they never print it or send it. A key path used ONLY that way is not a secret
+# read. The check is strict on purpose: anything it does not fully understand
+# (quotes inside the path, globs, a shell function named ssh, an exported
+# variable, an option that runs a local program) keeps the block.
+# Not rsync: its `-i` means --itemize-changes, so `rsync -i KEY host:` uploads KEY.
+SSH_CLIENTS: frozenset[str] = frozenset({"ssh", "scp", "sftp"})
+_SSH_WRAPPERS: frozenset[str] = frozenset({"sudo", "command", "nohup"})
+# Option letters that take a value, per client (OpenSSH man pages).
+_SSH_ARG_FLAGS = {
+    "ssh": set("BbcDEeFIiJLlmOoPpQRSWw"),
+    "scp": set("cDFiJloPSX"),
+    "sftp": set("BbcDFiJloPRSsX"),
+}
+# Options that make the client run or load a local program or file of the
+# caller's choosing (config file, ssh/sftp program, batch file, PKCS#11 library).
+_SSH_BAD_FLAGS = {"ssh": set("FI"), "scp": set("FSD"), "sftp": set("FSDb")}
+# The only -o settings allowed; others (ProxyCommand, LocalCommand, Match exec,
+# KnownHostsCommand, PKCS11Provider, SecurityKeyProvider, Include...) can run code.
+_SAFE_SSH_OPTIONS: frozenset[str] = frozenset({
+    "stricthostkeychecking", "userknownhostsfile", "connecttimeout", "serveraliveinterval",
+    "serveralivecountmax", "batchmode", "identitiesonly", "identityfile", "loglevel", "port",
+    "user", "compression", "connectionattempts", "passwordauthentication", "requesttty",
+    "exitonforwardfailure", "hostkeyalgorithms", "pubkeyacceptedkeytypes",
+    "pubkeyacceptedalgorithms", "addkeystoagent", "tcpkeepalive", "checkhostip",
+    "updatehostkeys", "hostname", "forwardagent", "globalknownhostsfile",
+})
+_VAR_REF = re.compile(r"^\$\{?([A-Za-z_]\w*)\}?$")
+_ASSIGN = re.compile(r"^([A-Za-z_]\w*)=(.*)$", re.S)
+# Shell features that can make `ssh` mean something else or reach a variable
+# without naming it: functions, aliases, PATH changes, exports, indirection, eval.
+_SHELL_TRICKS = re.compile(
+    r"\w\s*\(\s*\)\s*\{|\bfunction\s|\balias\s|\bPATH=|\bexport\s|\bdeclare\s|\btypeset\s|"
+    r"\$\{!|\beval\s|\bsource\s|(^|[;&|(\s])\.\s|(^|[;&|(\s])env\s|\bprintenv\b|"
+    r"\bset\s+(-\w*a|-o\s+allexport)"
+)
+# Programs that sweep up files the command never names (`tar cf - .`, `cp -r`).
+_SWEEPERS: frozenset[str] = frozenset({
+    "tar", "zip", "cp", "mv", "rsync", "find", "xargs", "cpio", "pax", "ditto", "git", "docker",
+})
+_GLOB = re.compile(r"[*?\[]|(?<!\$)\{")
+
+
+def _ssh_key_args(client: str, args: list[str]) -> list[str] | None:
+    """Login-key values from one ssh/scp/sftp call; None if it uses a risky option."""
+    takes, bad = _SSH_ARG_FLAGS[client], _SSH_BAD_FLAGS[client]
+    keys: list[str] = []
+    n, seen_host = 0, False
+    while n < len(args):
+        tok = args[n]
+        n += 1
+        if tok == "--":
+            break
+        if not tok.startswith("-") or tok == "-":
+            if client == "ssh":
+                if seen_host:
+                    break  # the rest is the remote command
+                seen_host = True
+            continue
+        letters = tok[1:]
+        for k, ch in enumerate(letters):
+            if ch in bad:
+                return None
+            if ch in takes:
+                value = letters[k + 1:]
+                if not value:
+                    if n >= len(args):
+                        return None
+                    value = args[n]
+                    n += 1
+                if ch == "i":
+                    keys.append(value)
+                elif ch == "o":
+                    name, _, val = value.partition("=")
+                    name = name.strip().lower()
+                    if " " in name or name not in _SAFE_SSH_OPTIONS:
+                        return None
+                    if name == "identityfile":
+                        keys.append(val)
+                break
+    return keys
+
+
+def _segments(command: str) -> list[list[str]] | None:
+    """Simple commands of `command`, split on operators outside quotes; None if unparsable."""
+    lexer = shlex.shlex(command.replace("\n", ";"), posix=True, punctuation_chars=True)
+    lexer.whitespace_split = True
+    out: list[list[str]] = [[]]
+    try:
+        for tok in lexer:
+            if tok and set(tok) <= set("();<>|&"):
+                out.append([])
+            else:
+                out[-1].append(tok)
+    except ValueError:
+        return None
+    return [seg for seg in out if seg]
+
+
+def _login_key_args(command: str) -> list[str] | None:
+    """Login keys of the ssh-family calls in `command`; None if one is risky."""
+    keys: list[str] = []
+    for tokens in _segments(command) or [None]:
+        if tokens is None:
+            return None
+        i = 0
+        while i < len(tokens) and (_ASSIGN.match(tokens[i]) or tokens[i] in _SSH_WRAPPERS):
+            i += 1
+        if i < len(tokens) and tokens[i] == "timeout":
+            i += 1
+            while i < len(tokens) and tokens[i].startswith("-"):
+                i += 1
+            i += 1  # the duration
+        if i >= len(tokens):
+            continue
+        prog = tokens[i]
+        client = os.path.basename(prog)
+        if client not in SSH_CLIENTS:
+            continue
+        if "/" in prog and os.path.dirname(prog) not in ("/usr/bin", "/bin"):
+            return None
+        found = _ssh_key_args(client, tokens[i + 1:])
+        if found is None:
+            return None
+        keys += found
+    return keys
+
+
+def _used_only_as_login_key(command: str, path: str) -> bool:
+    """Whether every mention of `path` in the command is an ssh login key.
+
+    The path must be spelled the same in the raw text and in the parsed words
+    (no quotes or backslashes inside it), every word naming it must be a login
+    key or one plain assignment, and every use of that variable must be a login
+    key too. No globs, file-sweeping programs or shell tricks anywhere.
+    """
+    if "=" in path:
+        path = path.split("=", 1)[1]
+    path = path.lstrip("@<>=&")
+    if not path or _SHELL_TRICKS.search(command):
+        return False
+    keys = _login_key_args(command)
+    if not keys:
+        return False
+    # shell_tokens (which found `path`) blanks out operator characters even
+    # inside quotes, so compare keys and raw text in that same flattened form.
+    keys = [_OPERATORS.sub(" ", k) for k in keys]
+    flat = _OPERATORS.sub(" ", command)
+    tokens = shell_tokens(command)
+    if invoked_utilities(command) & _SWEEPERS:
+        return False
+    if any(_GLOB.search(t) and not re.search(r"\s", t) for t in tokens):
+        return False
+    names: set[str] = set()
+    naming = 0
+    for tok in tokens:
+        if path not in tok:
+            continue
+        naming += 1
+        m = _ASSIGN.match(tok)
+        if tok == path:
+            continue
+        if m and m.group(2) == path and m.group(1).lower() != "identityfile":
+            names.add(m.group(1))
+        elif tok.lower() in (f"-i{path}", f"-oidentityfile={path}", f"identityfile={path}"):
+            continue
+        else:
+            return False
+    direct = sum(1 for k in keys if k == path)
+    if naming == 0 or flat.count(path) != naming or naming != direct + len(names):
+        return False
+    for name in names:
+        as_key = sum(1 for k in keys if (m := _VAR_REF.match(k)) and m.group(1) == name)
+        bare = len(re.findall(r"(?<![\w])" + name + r"(?![\w])", command))
+        if as_key == 0 or bare != as_key + 1:
+            return False
+    return True
+
+
 def reads_secret_file(command: str) -> tuple[bool, str]:
     """Whether a shell command discloses a protected file. Returns (hit, path).
 
@@ -265,7 +446,7 @@ def reads_secret_file(command: str) -> tuple[bool, str]:
     if not command:
         return False, ""
 
-    hits = protected_tokens(command)
+    hits = [h for h in protected_tokens(command) if not _used_only_as_login_key(command, h)]
     if not hits:
         return False, ""
 
