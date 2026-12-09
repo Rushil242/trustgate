@@ -37,6 +37,9 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   It also withholds an answer that sends the token back encoded (base64 at
   any offset or across lines, hex, URL, JSON or HTML escaping), withholds
   compressed answers it cannot check, and refuses tokens under 16 characters.
+- Card-number redaction no longer fires on a run of digits inside a UUID or hex
+  id. About 1 random UUID in 300 was being redacted as a card, which left an
+  honest request out of the evidence bundle.
 - **Starter policy**: `no-remote-pipe-to-shell` now looks at every stage of a
   pipeline and through wrappers (`| cat | python3`, `| env bash`, `| xargs`),
   which it used to miss. It still blocks every shell and interpreter fed a
