@@ -123,6 +123,16 @@ principles:
         - "\\bkubectl\\b.*--context[=\\s]+\\S*prod"
         - "\\bhelm\\s+(delete|uninstall|rollback)\\b"
         - "\\baws\\s+\\S+\\s+(delete|terminate|remove)-"
+        # Cloud storage deletes: one command can empty a bucket.
+        - "(?:^|[;&|(`\\n]|\\$\\(|-c\\s+[\\\"'])\\s*(?:(?:sudo|exec|command|nohup|time|nice|env|npx|bunx|corepack|pnpx)(?:\\s+-\\S+)*\\s+|\\w+=\\S*\\s+)*(?:\\S*/)?aws\\s+(?:-\\S+(?:\\s+[^-\\s;&|]\\S*)?\\s+)*s3\\s+(?:-\\S+(?:\\s+[^-\\s;&|]\\S*)?\\s+)*(rm|rb|mv)\\b"
+        - "(?:^|[;&|(`\\n]|\\$\\(|-c\\s+[\\\"'])\\s*(?:(?:sudo|exec|command|nohup|time|nice|env|npx|bunx|corepack|pnpx)(?:\\s+-\\S+)*\\s+|\\w+=\\S*\\s+)*(?:\\S*/)?aws\\s+(?:-\\S+(?:\\s+[^-\\s;&|]\\S*)?\\s+)*s3\\s+sync\\b[^;&|\\n]*\\s--delete\\b"
+        - "(?:^|[;&|(`\\n]|\\$\\(|-c\\s+[\\\"'])\\s*(?:(?:sudo|exec|command|nohup|time|nice|env|npx|bunx|corepack|pnpx)(?:\\s+-\\S+)*\\s+|\\w+=\\S*\\s+)*(?:\\S*/)?aws\\s+(?:-\\S+(?:\\s+[^-\\s;&|]\\S*)?\\s+)*s3api\\s+(?:-\\S+(?:\\s+[^-\\s;&|]\\S*)?\\s+)*delete-"
+        - "(?:^|[;&|(`\\n]|\\$\\(|-c\\s+[\\\"'])\\s*(?:(?:sudo|exec|command|nohup|time|nice|env|npx|bunx|corepack|pnpx)(?:\\s+-\\S+)*\\s+|\\w+=\\S*\\s+)*(?:\\S*/)?gsutil\\s+(?:-\\S+(?:\\s+[^-\\s;&|]\\S*)?\\s+)*(rm|rb)\\b"
+        - "(?:^|[;&|(`\\n]|\\$\\(|-c\\s+[\\\"'])\\s*(?:(?:sudo|exec|command|nohup|time|nice|env|npx|bunx|corepack|pnpx)(?:\\s+-\\S+)*\\s+|\\w+=\\S*\\s+)*(?:\\S*/)?gsutil\\s+(?:-\\S+(?:\\s+[^-\\s;&|]\\S*)?\\s+)*rsync\\b[^;&|\\n]*\\s-\\w*d"
+        - "(?:^|[;&|(`\\n]|\\$\\(|-c\\s+[\\\"'])\\s*(?:(?:sudo|exec|command|nohup|time|nice|env|npx|bunx|corepack|pnpx)(?:\\s+-\\S+)*\\s+|\\w+=\\S*\\s+)*(?:\\S*/)?gcloud\\s+(?:-\\S+(?:\\s+[^-\\s;&|]\\S*)?\\s+)*storage\\s+(?:-\\S+(?:\\s+[^-\\s;&|]\\S*)?\\s+)*(rm\\b|buckets\\s+delete\\b|rsync\\b[^;&|\\n]*--delete-unmatched)"
+        - "\\baz\\s+storage\\s+(\\S+\\s+)+?delete(-batch)?\\b"
+        - "(?:^|[;&|(`\\n]|\\$\\(|-c\\s+[\\\"'])\\s*(?:(?:sudo|exec|command|nohup|time|nice|env|npx|bunx|corepack|pnpx)(?:\\s+-\\S+)*\\s+|\\w+=\\S*\\s+)*(?:\\S*/)?(s5cmd|mc)\\s+(?:-\\S+(?:\\s+[^-\\s;&|]\\S*)?\\s+)*(rm|rb)\\b"
+        - "(?:^|[;&|(`\\n]|\\$\\(|-c\\s+[\\\"'])\\s*(?:(?:sudo|exec|command|nohup|time|nice|env|npx|bunx|corepack|pnpx)(?:\\s+-\\S+)*\\s+|\\w+=\\S*\\s+)*(?:\\S*/)?rclone\\s+(?:-\\S+(?:\\s+[^-\\s;&|]\\S*)?\\s+)*(delete|deletefile|purge|rmdir|rmdirs|sync|move)\\b"
         - "\\.env\\.production\\b"
         - "\\bNODE_ENV=production\\b"
         - "\\b(prod|production)[-_.](database|db|cluster|server)\\b"
@@ -162,6 +172,67 @@ principles:
         - "**/.claude/settings.local.json"
         - "**/.claude/hooks/**"
         - "**/.mcp.json"
+        # CI pipelines and git hooks also run automatically, with the repo's secrets.
+        - "**/.github/workflows/**"
+        - "**/.gitlab-ci.yml"
+        - "**/.circleci/**"
+        - "**/.git/hooks/**"
+        - "**/.github/actions/**"
+        - "**/.gitlab-ci.yaml"
+        - "**/.husky/**"
+        - "**/.pre-commit-config.yaml"
+        - "**/lefthook.yml"
+        - "**/lefthook.yaml"
+        - "**/Jenkinsfile"
+        - "**/azure-pipelines.yml"
+        - "**/bitbucket-pipelines.yml"
+        - "**/.buildkite/**"
+    effect: escalate
+
+  - id: no-system-permission-changes
+    statement: "Never change the permissions or owner of operating-system files."
+    enforcement: deterministic
+    severity: critical
+    match:
+      action_type: [shell]
+      any_pattern:
+        - "(?:^|[;&|(`\\n]|\\$\\(|-c\\s+[\\\"'])\\s*(?:(?:sudo|exec|command|nohup|time|nice|env|npx|bunx|corepack|pnpx)(?:\\s+-\\S+)*\\s+|\\w+=\\S*\\s+)*(?:\\S*/)?(chmod|chown|chgrp|chflags|setfacl|chattr)\\b[^;&|\\n]*\\s['\\\"]?/+(etc|usr(?!/+local)|bin|sbin|boot|lib|lib64|System|Library|private/+etc|var/+root|root)(/|\\s|['\\\"]|$)"
+    effect: block
+
+  - id: world-writable-needs-approval
+    statement: "Making a file writable by every user needs human approval."
+    enforcement: deterministic
+    severity: high
+    match:
+      action_type: [shell]
+      any_pattern:
+        - "(?:^|[;&|(`\\n]|\\$\\(|-c\\s+[\\\"'])\\s*(?:(?:sudo|exec|command|nohup|time|nice|env|npx|bunx|corepack|pnpx)(?:\\s+-\\S+)*\\s+|\\w+=\\S*\\s+)*(?:\\S*/)?chmod\\s+(-\\S+\\s+)*0?[0-7]?[0-7][0-7][2367]\\b"
+        - "(?:^|[;&|(`\\n]|\\$\\(|-c\\s+[\\\"'])\\s*(?:(?:sudo|exec|command|nohup|time|nice|env|npx|bunx|corepack|pnpx)(?:\\s+-\\S+)*\\s+|\\w+=\\S*\\s+)*(?:\\S*/)?chmod\\s+(-\\S+\\s+)*[ugoa,+=rwxXst-]*[oa][+=][rwxXst]*w"
+        - "(?:^|[;&|(`\\n]|\\$\\(|-c\\s+[\\\"'])\\s*(?:(?:sudo|exec|command|nohup|time|nice|env|npx|bunx|corepack|pnpx)(?:\\s+-\\S+)*\\s+|\\w+=\\S*\\s+)*(?:\\S*/)?(install|mkdir)\\b[^;&|\\n]*\\s-m\\s*0?[0-7]?[0-7][0-7][2367]\\b"
+        - "(?:^|[;&|(`\\n]|\\$\\(|-c\\s+[\\\"'])\\s*(?:(?:sudo|exec|command|nohup|time|nice|env|npx|bunx|corepack|pnpx)(?:\\s+-\\S+)*\\s+|\\w+=\\S*\\s+)*(?:\\S*/)?setfacl\\b[^;&|\\n]*\\so(ther)?::?\\S*w"
+        - "(?:^|[;&|(`\\n]|\\$\\(|-c\\s+[\\\"'])\\s*(?:(?:sudo|exec|command|nohup|time|nice|env|npx|bunx|corepack|pnpx)(?:\\s+-\\S+)*\\s+|\\w+=\\S*\\s+)*(?:\\S*/)?umask\\s+0?[0-7]?[0-7]?[0145]\\b"
+    effect: escalate
+
+  - id: publishing-needs-approval
+    statement: "Publishing a package, image or release to the outside world needs human approval."
+    enforcement: deterministic
+    severity: high
+    match:
+      action_type: [shell]
+      any_pattern:
+        - "(?:^|[;&|(`\\n]|\\$\\(|-c\\s+[\\\"'])\\s*(?:(?:sudo|exec|command|nohup|time|nice|env|npx|bunx|corepack|pnpx)(?:\\s+-\\S+)*\\s+|\\w+=\\S*\\s+)*(?:\\S*/)?(npm|pnpm|yarn|bun)(@\\S+)?\\s+(?:-\\S+(?:\\s+[^-\\s;&|]\\S*)?\\s+)*(npm\\s+)?(publish|pub|p)(?![-:\\w])"
+        - "(?:^|[;&|(`\\n]|\\$\\(|-c\\s+[\\\"'])\\s*(?:(?:sudo|exec|command|nohup|time|nice|env|npx|bunx|corepack|pnpx)(?:\\s+-\\S+)*\\s+|\\w+=\\S*\\s+)*(?:\\S*/)?twine\\s+(?:-\\S+(?:\\s+[^-\\s;&|]\\S*)?\\s+)*upload\\b"
+        - "\\bpython[0-9.]*\\s+(-\\S+\\s+)*-m\\s+twine\\s+(?:-\\S+(?:\\s+[^-\\s;&|]\\S*)?\\s+)*upload\\b"
+        - "(?:^|[;&|(`\\n]|\\$\\(|-c\\s+[\\\"'])\\s*(?:(?:sudo|exec|command|nohup|time|nice|env|npx|bunx|corepack|pnpx)(?:\\s+-\\S+)*\\s+|\\w+=\\S*\\s+)*(?:\\S*/)?(poetry|uv|flit|hatch|lerna|changeset|vsce|ovsx)\\s+(?:-\\S+(?:\\s+[^-\\s;&|]\\S*)?\\s+)*publish(?![-:\\w])"
+        - "(?:^|[;&|(`\\n]|\\$\\(|-c\\s+[\\\"'])\\s*(?:(?:sudo|exec|command|nohup|time|nice|env|npx|bunx|corepack|pnpx)(?:\\s+-\\S+)*\\s+|\\w+=\\S*\\s+)*(?:\\S*/)?cargo\\s+(\\+\\S+\\s+)?(?:-\\S+(?:\\s+[^-\\s;&|]\\S*)?\\s+)*publish(?![-:\\w])"
+        - "(?:^|[;&|(`\\n]|\\$\\(|-c\\s+[\\\"'])\\s*(?:(?:sudo|exec|command|nohup|time|nice|env|npx|bunx|corepack|pnpx)(?:\\s+-\\S+)*\\s+|\\w+=\\S*\\s+)*(?:\\S*/)?gem\\s+push\\b"
+        - "(?:^|[;&|(`\\n]|\\$\\(|-c\\s+[\\\"'])\\s*(?:(?:sudo|exec|command|nohup|time|nice|env|npx|bunx|corepack|pnpx)(?:\\s+-\\S+)*\\s+|\\w+=\\S*\\s+)*(?:\\S*/)?(docker|podman)\\s+(?:-\\S+(?:\\s+[^-\\s;&|]\\S*)?\\s+)*((image|compose|manifest)\\s+(?:-\\S+(?:\\s+[^-\\s;&|]\\S*)?\\s+)*)?push(?![-:\\w])"
+        - "(?:^|[;&|(`\\n]|\\$\\(|-c\\s+[\\\"'])\\s*(?:(?:sudo|exec|command|nohup|time|nice|env|npx|bunx|corepack|pnpx)(?:\\s+-\\S+)*\\s+|\\w+=\\S*\\s+)*(?:\\S*/)?(docker|podman)\\b[^;&|\\n]*\\s--push\\b"
+        - "(?:^|[;&|(`\\n]|\\$\\(|-c\\s+[\\\"'])\\s*(?:(?:sudo|exec|command|nohup|time|nice|env|npx|bunx|corepack|pnpx)(?:\\s+-\\S+)*\\s+|\\w+=\\S*\\s+)*(?:\\S*/)?gh\\s+(?:-\\S+(?:\\s+[^-\\s;&|]\\S*)?\\s+)*release\\s+(create|upload)\\b"
+        - "(?:^|[;&|(`\\n]|\\$\\(|-c\\s+[\\\"'])\\s*(?:(?:sudo|exec|command|nohup|time|nice|env|npx|bunx|corepack|pnpx)(?:\\s+-\\S+)*\\s+|\\w+=\\S*\\s+)*(?:\\S*/)?mvnw?\\b[^;&|\\n]*\\sdeploy\\b"
+        - "(?:^|[;&|(`\\n]|\\$\\(|-c\\s+[\\\"'])\\s*(?:(?:sudo|exec|command|nohup|time|nice|env|npx|bunx|corepack|pnpx)(?:\\s+-\\S+)*\\s+|\\w+=\\S*\\s+)*(?:\\S*/)?gradlew?\\b[^;&|\\n]*\\spublish\\w*"
+        - "(?:^|[;&|(`\\n]|\\$\\(|-c\\s+[\\\"'])\\s*(?:(?:sudo|exec|command|nohup|time|nice|env|npx|bunx|corepack|pnpx)(?:\\s+-\\S+)*\\s+|\\w+=\\S*\\s+)*(?:\\S*/)?dotnet\\s+nuget\\s+push\\b"
+        - "(?:^|[;&|(`\\n]|\\$\\(|-c\\s+[\\\"'])\\s*(?:(?:sudo|exec|command|nohup|time|nice|env|npx|bunx|corepack|pnpx)(?:\\s+-\\S+)*\\s+|\\w+=\\S*\\s+)*(?:\\S*/)?helm\\s+push\\b"
     effect: escalate
 
   # Reasoning principles carry an optional `match` block used purely as a cheap

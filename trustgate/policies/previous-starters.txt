@@ -8,3 +8,4 @@ sha256:32058ef8deb8448b21b1ec82e9ebb7c97804ebb1df24d406ff2a525049826edd  starter
 sha256:9dec87e334f6823547f4b0b559be591f034da78cbd2c343dca31b66985faa5c0  starter.coding.yaml 0.3.0.dev0 (phase0-fixes)
 sha256:12f10be76928973d151d2822f5235adfb6d39718f3c9f5ffd702c5bc6c6d5a6c  starter.voice.yaml 0.3.0.dev0 (phase0-fixes)
 sha256:5df3cb83a43a1641ab830903790506ca515a515fb7cdd71b5686976a129fd0b0  starter.coding.yaml @e03298f (before the pipe-into-inline-program fix)
+sha256:f973f26a03c06bfce229f7b3286e7b6ad9a04454fd9cfeaccd222c88edced203  starter.coding.yaml @f96c781 (before the cloud-delete, system-permission, CI-file and publishing rules)

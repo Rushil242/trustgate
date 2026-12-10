@@ -183,9 +183,13 @@ def path_matches_glob(path: str, pattern: str) -> bool:
     tried stripped, and the basename is tried as well. Being generous here is
     correct: these globs name things that must never be touched.
     """
-    candidates = {path, normalize_path(path), posixpath.basename(path)}
-    if path.startswith("~/"):
-        candidates.add(path[2:])
+    norm = normalize_path(path)
+    # `a//b`, `a/./b` and `a/x/../b` name the same file as `a/b` (lexically; no
+    # disk lookup), so `.claude//settings.json` must not slip past `**/.claude/...`.
+    candidates = {path, norm, posixpath.basename(path), posixpath.normpath(norm)}
+    for c in list(candidates):
+        if c.startswith("~/"):
+            candidates.add(c[2:])
     candidates = {c.lower() for c in candidates if c}
 
     patterns = {pattern.lower()}

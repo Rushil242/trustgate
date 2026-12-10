@@ -37,6 +37,21 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   It also withholds an answer that sends the token back encoded (base64 at
   any offset or across lines, hex, URL, JSON or HTML escaping), withholds
   compressed answers it cannot check, and refuses tokens under 16 characters.
+- Starter policy: four risky calls the friction study missed are now stopped.
+  Cloud storage deletes (aws s3 rm/rb/mv, s3api delete-, gsutil, gcloud storage,
+  az storage, s5cmd, rclone) need approval. Changing permissions or owner of
+  system folders (/etc, /usr but not /usr/local, /bin, /System, /Library) is
+  blocked; making a file writable by everyone (chmod 777, o+w, install -m 777,
+  umask 000) needs approval. Publishing a package, image or release (npm, pnpm,
+  yarn, bun, twine, poetry, uv, cargo, gem, docker push or --push, gh release,
+  lerna, changeset, mvn deploy, gradle publish, nuget) needs approval. These
+  patterns only match where a program starts, so the same words in a commit
+  message or an echo are not stopped. CI files and git hooks (.github/workflows,
+  .github/actions, .gitlab-ci, .circleci, .husky, .pre-commit-config.yaml,
+  Jenkinsfile and others) join the files whose edits need approval. The previous
+  starter's digest stays trusted.
+- Path rules now also match the cleaned form of a path, so `.claude//settings.json`
+  or `a/./b` no longer slips past a protected-file glob.
 - `ssh -i KEY`, `scp -i KEY` and `sftp -i KEY` no longer count as reading a
   secret when the key is used only as the login key. Any other mention of the
   key in the same command (cat, a copy, an upload, a redirect, a glob, a sweep by
