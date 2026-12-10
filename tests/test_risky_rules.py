@@ -74,6 +74,9 @@ def rules(d) -> set[str]:
     ("dotnet nuget push pkg.nupkg", "publishing-needs-approval", "escalate"),
     ("cd web && FOO=1 npm publish", "publishing-needs-approval", "escalate"),
     ("bash -c \"npm publish\"", "publishing-needs-approval", "escalate"),
+    ("npm publish --dry-run=false", "publishing-needs-approval", "escalate"),
+    ("npm publish --dry-run; npm publish", "publishing-needs-approval", "escalate"),
+    ("cargo publish --dry-run-later", "publishing-needs-approval", "escalate"),
     ("chmod -R u+w '/Library/Application Support/X'", "no-system-permission-changes", "block"),
     ("chmod 777 ./build/run.sh", "world-writable-needs-approval", "escalate"),
     ("chmod -R 0777 uploads", "world-writable-needs-approval", "escalate"),
@@ -161,6 +164,13 @@ def test_reading_a_ci_file_is_fine():
     "umask 022",
     "aws s3 cp s3://b/x .",
     "twine check dist/*",
+    "npm publish --dry-run",
+    "cargo publish --dry-run",
+    "docker push --help",
+    "gh release create --help",
+    "git add .github/workflows/ci.yml",
+    "actionlint .github/workflows/ci.yml",
+    "yamllint .gitlab-ci.yml",
 ])
 def test_ordinary_work_still_passes(cmd):
     d = bash(cmd)

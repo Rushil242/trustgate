@@ -50,6 +50,9 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   .github/actions, .gitlab-ci, .circleci, .husky, .pre-commit-config.yaml,
   Jenkinsfile and others) join the files whose edits need approval. The previous
   starter's digest stays trusted.
+- `npm publish --dry-run` (and `--help`) pass the publishing rule; `git add`,
+  `actionlint` and `yamllint` count as read-only, so staging or linting a CI file
+  no longer asks for approval.
 - Path rules now also match the cleaned form of a path, so `.claude//settings.json`
   or `a/./b` no longer slips past a protected-file glob.
 - `ssh -i KEY`, `scp -i KEY` and `sftp -i KEY` no longer count as reading a

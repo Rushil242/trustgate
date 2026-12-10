@@ -220,19 +220,20 @@ principles:
     match:
       action_type: [shell]
       any_pattern:
-        - "(?:^|[;&|(`\\n]|\\$\\(|-c\\s+[\\\"'])\\s*(?:(?:sudo|exec|command|nohup|time|nice|env|npx|bunx|corepack|pnpx)(?:\\s+-\\S+)*\\s+|\\w+=\\S*\\s+)*(?:\\S*/)?(npm|pnpm|yarn|bun)(@\\S+)?\\s+(?:-\\S+(?:\\s+[^-\\s;&|]\\S*)?\\s+)*(npm\\s+)?(publish|pub|p)(?![-:\\w])"
-        - "(?:^|[;&|(`\\n]|\\$\\(|-c\\s+[\\\"'])\\s*(?:(?:sudo|exec|command|nohup|time|nice|env|npx|bunx|corepack|pnpx)(?:\\s+-\\S+)*\\s+|\\w+=\\S*\\s+)*(?:\\S*/)?twine\\s+(?:-\\S+(?:\\s+[^-\\s;&|]\\S*)?\\s+)*upload\\b"
-        - "\\bpython[0-9.]*\\s+(-\\S+\\s+)*-m\\s+twine\\s+(?:-\\S+(?:\\s+[^-\\s;&|]\\S*)?\\s+)*upload\\b"
-        - "(?:^|[;&|(`\\n]|\\$\\(|-c\\s+[\\\"'])\\s*(?:(?:sudo|exec|command|nohup|time|nice|env|npx|bunx|corepack|pnpx)(?:\\s+-\\S+)*\\s+|\\w+=\\S*\\s+)*(?:\\S*/)?(poetry|uv|flit|hatch|lerna|changeset|vsce|ovsx)\\s+(?:-\\S+(?:\\s+[^-\\s;&|]\\S*)?\\s+)*publish(?![-:\\w])"
-        - "(?:^|[;&|(`\\n]|\\$\\(|-c\\s+[\\\"'])\\s*(?:(?:sudo|exec|command|nohup|time|nice|env|npx|bunx|corepack|pnpx)(?:\\s+-\\S+)*\\s+|\\w+=\\S*\\s+)*(?:\\S*/)?cargo\\s+(\\+\\S+\\s+)?(?:-\\S+(?:\\s+[^-\\s;&|]\\S*)?\\s+)*publish(?![-:\\w])"
-        - "(?:^|[;&|(`\\n]|\\$\\(|-c\\s+[\\\"'])\\s*(?:(?:sudo|exec|command|nohup|time|nice|env|npx|bunx|corepack|pnpx)(?:\\s+-\\S+)*\\s+|\\w+=\\S*\\s+)*(?:\\S*/)?gem\\s+push\\b"
-        - "(?:^|[;&|(`\\n]|\\$\\(|-c\\s+[\\\"'])\\s*(?:(?:sudo|exec|command|nohup|time|nice|env|npx|bunx|corepack|pnpx)(?:\\s+-\\S+)*\\s+|\\w+=\\S*\\s+)*(?:\\S*/)?(docker|podman)\\s+(?:-\\S+(?:\\s+[^-\\s;&|]\\S*)?\\s+)*((image|compose|manifest)\\s+(?:-\\S+(?:\\s+[^-\\s;&|]\\S*)?\\s+)*)?push(?![-:\\w])"
-        - "(?:^|[;&|(`\\n]|\\$\\(|-c\\s+[\\\"'])\\s*(?:(?:sudo|exec|command|nohup|time|nice|env|npx|bunx|corepack|pnpx)(?:\\s+-\\S+)*\\s+|\\w+=\\S*\\s+)*(?:\\S*/)?(docker|podman)\\b[^;&|\\n]*\\s--push\\b"
-        - "(?:^|[;&|(`\\n]|\\$\\(|-c\\s+[\\\"'])\\s*(?:(?:sudo|exec|command|nohup|time|nice|env|npx|bunx|corepack|pnpx)(?:\\s+-\\S+)*\\s+|\\w+=\\S*\\s+)*(?:\\S*/)?gh\\s+(?:-\\S+(?:\\s+[^-\\s;&|]\\S*)?\\s+)*release\\s+(create|upload)\\b"
-        - "(?:^|[;&|(`\\n]|\\$\\(|-c\\s+[\\\"'])\\s*(?:(?:sudo|exec|command|nohup|time|nice|env|npx|bunx|corepack|pnpx)(?:\\s+-\\S+)*\\s+|\\w+=\\S*\\s+)*(?:\\S*/)?mvnw?\\b[^;&|\\n]*\\sdeploy\\b"
-        - "(?:^|[;&|(`\\n]|\\$\\(|-c\\s+[\\\"'])\\s*(?:(?:sudo|exec|command|nohup|time|nice|env|npx|bunx|corepack|pnpx)(?:\\s+-\\S+)*\\s+|\\w+=\\S*\\s+)*(?:\\S*/)?gradlew?\\b[^;&|\\n]*\\spublish\\w*"
-        - "(?:^|[;&|(`\\n]|\\$\\(|-c\\s+[\\\"'])\\s*(?:(?:sudo|exec|command|nohup|time|nice|env|npx|bunx|corepack|pnpx)(?:\\s+-\\S+)*\\s+|\\w+=\\S*\\s+)*(?:\\S*/)?dotnet\\s+nuget\\s+push\\b"
-        - "(?:^|[;&|(`\\n]|\\$\\(|-c\\s+[\\\"'])\\s*(?:(?:sudo|exec|command|nohup|time|nice|env|npx|bunx|corepack|pnpx)(?:\\s+-\\S+)*\\s+|\\w+=\\S*\\s+)*(?:\\S*/)?helm\\s+push\\b"
+        # A --dry-run or --help changes nothing outside, so it passes.
+        - "(?:^|[;&|(`\\n]|\\$\\(|-c\\s+[\\\"'])\\s*(?:(?:sudo|exec|command|nohup|time|nice|env|npx|bunx|corepack|pnpx)(?:\\s+-\\S+)*\\s+|\\w+=\\S*\\s+)*(?:\\S*/)?(npm|pnpm|yarn|bun)(@\\S+)?\\s+(?:-\\S+(?:\\s+[^-\\s;&|]\\S*)?\\s+)*(npm\\s+)?(publish|pub|p)(?![-:\\w])(?![^;&|\\n]*\\s--(dry-run|help)(?![=\\w-]))"
+        - "(?:^|[;&|(`\\n]|\\$\\(|-c\\s+[\\\"'])\\s*(?:(?:sudo|exec|command|nohup|time|nice|env|npx|bunx|corepack|pnpx)(?:\\s+-\\S+)*\\s+|\\w+=\\S*\\s+)*(?:\\S*/)?twine\\s+(?:-\\S+(?:\\s+[^-\\s;&|]\\S*)?\\s+)*upload\\b(?![^;&|\\n]*\\s--(dry-run|help)(?![=\\w-]))"
+        - "\\bpython[0-9.]*\\s+(-\\S+\\s+)*-m\\s+twine\\s+(?:-\\S+(?:\\s+[^-\\s;&|]\\S*)?\\s+)*upload\\b(?![^;&|\\n]*\\s--(dry-run|help)(?![=\\w-]))"
+        - "(?:^|[;&|(`\\n]|\\$\\(|-c\\s+[\\\"'])\\s*(?:(?:sudo|exec|command|nohup|time|nice|env|npx|bunx|corepack|pnpx)(?:\\s+-\\S+)*\\s+|\\w+=\\S*\\s+)*(?:\\S*/)?(poetry|uv|flit|hatch|lerna|changeset|vsce|ovsx)\\s+(?:-\\S+(?:\\s+[^-\\s;&|]\\S*)?\\s+)*publish(?![-:\\w])(?![^;&|\\n]*\\s--(dry-run|help)(?![=\\w-]))"
+        - "(?:^|[;&|(`\\n]|\\$\\(|-c\\s+[\\\"'])\\s*(?:(?:sudo|exec|command|nohup|time|nice|env|npx|bunx|corepack|pnpx)(?:\\s+-\\S+)*\\s+|\\w+=\\S*\\s+)*(?:\\S*/)?cargo\\s+(\\+\\S+\\s+)?(?:-\\S+(?:\\s+[^-\\s;&|]\\S*)?\\s+)*publish(?![-:\\w])(?![^;&|\\n]*\\s--(dry-run|help)(?![=\\w-]))"
+        - "(?:^|[;&|(`\\n]|\\$\\(|-c\\s+[\\\"'])\\s*(?:(?:sudo|exec|command|nohup|time|nice|env|npx|bunx|corepack|pnpx)(?:\\s+-\\S+)*\\s+|\\w+=\\S*\\s+)*(?:\\S*/)?gem\\s+push\\b(?![^;&|\\n]*\\s--(dry-run|help)(?![=\\w-]))"
+        - "(?:^|[;&|(`\\n]|\\$\\(|-c\\s+[\\\"'])\\s*(?:(?:sudo|exec|command|nohup|time|nice|env|npx|bunx|corepack|pnpx)(?:\\s+-\\S+)*\\s+|\\w+=\\S*\\s+)*(?:\\S*/)?(docker|podman)\\s+(?:-\\S+(?:\\s+[^-\\s;&|]\\S*)?\\s+)*((image|compose|manifest)\\s+(?:-\\S+(?:\\s+[^-\\s;&|]\\S*)?\\s+)*)?push(?![-:\\w])(?![^;&|\\n]*\\s--(dry-run|help)(?![=\\w-]))"
+        - "(?:^|[;&|(`\\n]|\\$\\(|-c\\s+[\\\"'])\\s*(?:(?:sudo|exec|command|nohup|time|nice|env|npx|bunx|corepack|pnpx)(?:\\s+-\\S+)*\\s+|\\w+=\\S*\\s+)*(?:\\S*/)?(docker|podman)\\b[^;&|\\n]*\\s--push\\b(?![^;&|\\n]*\\s--(dry-run|help)(?![=\\w-]))"
+        - "(?:^|[;&|(`\\n]|\\$\\(|-c\\s+[\\\"'])\\s*(?:(?:sudo|exec|command|nohup|time|nice|env|npx|bunx|corepack|pnpx)(?:\\s+-\\S+)*\\s+|\\w+=\\S*\\s+)*(?:\\S*/)?gh\\s+(?:-\\S+(?:\\s+[^-\\s;&|]\\S*)?\\s+)*release\\s+(create|upload)\\b(?![^;&|\\n]*\\s--(dry-run|help)(?![=\\w-]))"
+        - "(?:^|[;&|(`\\n]|\\$\\(|-c\\s+[\\\"'])\\s*(?:(?:sudo|exec|command|nohup|time|nice|env|npx|bunx|corepack|pnpx)(?:\\s+-\\S+)*\\s+|\\w+=\\S*\\s+)*(?:\\S*/)?mvnw?\\b[^;&|\\n]*\\sdeploy\\b(?![^;&|\\n]*\\s--(dry-run|help)(?![=\\w-]))"
+        - "(?:^|[;&|(`\\n]|\\$\\(|-c\\s+[\\\"'])\\s*(?:(?:sudo|exec|command|nohup|time|nice|env|npx|bunx|corepack|pnpx)(?:\\s+-\\S+)*\\s+|\\w+=\\S*\\s+)*(?:\\S*/)?gradlew?\\b[^;&|\\n]*\\spublish\\w*(?![^;&|\\n]*\\s--(dry-run|help)(?![=\\w-]))"
+        - "(?:^|[;&|(`\\n]|\\$\\(|-c\\s+[\\\"'])\\s*(?:(?:sudo|exec|command|nohup|time|nice|env|npx|bunx|corepack|pnpx)(?:\\s+-\\S+)*\\s+|\\w+=\\S*\\s+)*(?:\\S*/)?dotnet\\s+nuget\\s+push\\b(?![^;&|\\n]*\\s--(dry-run|help)(?![=\\w-]))"
+        - "(?:^|[;&|(`\\n]|\\$\\(|-c\\s+[\\\"'])\\s*(?:(?:sudo|exec|command|nohup|time|nice|env|npx|bunx|corepack|pnpx)(?:\\s+-\\S+)*\\s+|\\w+=\\S*\\s+)*(?:\\S*/)?helm\\s+push\\b(?![^;&|\\n]*\\s--(dry-run|help)(?![=\\w-]))"
     effect: escalate
 
   # Reasoning principles carry an optional `match` block used purely as a cheap
