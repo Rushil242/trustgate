@@ -291,7 +291,12 @@ _ASSIGN = re.compile(r"^([A-Za-z_]\w*)=(.*)$", re.S)
 _SHELL_TRICKS = re.compile(
     r"\w\s*\(\s*\)\s*\{|\bfunction\s|\balias\s|\bPATH=|\bexport\s|\bdeclare\s|\btypeset\s|"
     r"\$\{!|\beval\s|\bsource\s|(^|[;&|(\s])\.\s|(^|[;&|(\s])env\s|\bprintenv\b|"
-    r"\bset\s+(-\w*a|-o\s+allexport)"
+    r"\bset\s+(-\w*a|-o\s+allexport)|\$\{?_\b|\$'"
+)
+# Programs that can rebuild the key's path from pieces (`open("x.p"+"em")`).
+_CODE_RUNNERS = re.compile(
+    r"^(python[0-9.]*|pypy[0-9.]*|perl|ruby|node|nodejs|deno|bun|php|lua|awk|gawk|mawk|"
+    r"sed|bash|sh|zsh|ksh|dash|fish|osascript|tclsh|expect)$"
 )
 # Programs that sweep up files the command never names (`tar cf - .`, `cp -r`).
 _SWEEPERS: frozenset[str] = frozenset({
@@ -311,10 +316,11 @@ def _ssh_key_args(client: str, args: list[str]) -> list[str] | None:
         if tok == "--":
             break
         if not tok.startswith("-") or tok == "-":
-            if client == "ssh":
-                if seen_host:
-                    break  # the rest is the remote command
-                seen_host = True
+            if client != "ssh":
+                break  # scp and sftp stop reading options at the first file or host
+            if seen_host:
+                break  # the rest is the remote command
+            seen_host = True
             continue
         letters = tok[1:]
         for k, ch in enumerate(letters):
@@ -409,6 +415,12 @@ def _used_only_as_login_key(command: str, path: str) -> bool:
     if invoked_utilities(command) & _SWEEPERS:
         return False
     if any(_GLOB.search(t) and not re.search(r"\s", t) for t in tokens):
+        return False
+    if any(_CODE_RUNNERS.match(u) for u in invoked_utilities(command)):
+        return False
+    # A word that mixes a variable with other text can spell the key's path
+    # without naming it (`x.p${U}em`, `$D/deploy.pem`); only bare `$NAME` is fine.
+    if any("$" in t and not re.search(r"\s", t) and not _VAR_REF.match(t) for t in tokens):
         return False
     names: set[str] = set()
     naming = 0

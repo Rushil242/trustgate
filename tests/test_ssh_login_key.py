@@ -73,6 +73,16 @@ BLOCKED = [
     f'set -a; KEY={PEM}; ssh -i "$KEY" h; python3 -c "print(1)"',
     f"ssh -i {PEM} h ls\ncat {PEM}",
     f"ssh -i '{PEM}' h 'ls'; cat \"{PEM}\"",
+    # Found in review of the second version.
+    f"scp a -i {PEM} h:",
+    f"scp -r d -i {PEM} h:",
+    f'ssh h -i {PEM}; cat "$_"',
+    f'ssh h -i {PEM}; echo "$(<$_)"',
+    "ssh -i {p} h; cat $'{q}'".format(p=PEM, q=PEM.replace(".pem", ".p\\x65m")),
+    "ssh -i {p} h; cat {q}".format(p=PEM, q=PEM.replace(".pem", ".p${U}em")),
+    "ssh -i {p} h; cat {q}".format(p=PEM, q=PEM.replace(".pem", ".pe$U'm'")),
+    f"ssh -i {PEM} h; python3 -c 'print(open(\"~/keys/deploy.p\"+\"em\").read())'",
+    f"D=~/keys; ssh -i {PEM} h; cat $D/deploy" + ".pem",
 ]
 
 
