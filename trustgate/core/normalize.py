@@ -183,9 +183,13 @@ def path_matches_glob(path: str, pattern: str) -> bool:
     tried stripped, and the basename is tried as well. Being generous here is
     correct: these globs name things that must never be touched.
     """
-    candidates = {path, normalize_path(path), posixpath.basename(path)}
-    if path.startswith("~/"):
-        candidates.add(path[2:])
+    norm = normalize_path(path)
+    # `a//b`, `a/./b` and `a/x/../b` name the same file as `a/b` (lexically; no
+    # disk lookup), so `.claude//settings.json` must not slip past `**/.claude/...`.
+    candidates = {path, norm, posixpath.basename(path), posixpath.normpath(norm)}
+    for c in list(candidates):
+        if c.startswith("~/"):
+            candidates.add(c[2:])
     candidates = {c.lower() for c in candidates if c}
 
     patterns = {pattern.lower()}
@@ -279,10 +283,12 @@ _READ_ONLY_PROGRAMS = frozenset({
     "cat", "less", "more", "head", "tail", "grep", "egrep", "fgrep", "rg", "ls", "find",
     "wc", "file", "stat", "du", "echo", "printf", "pwd", "cd", "test", "[", "true",
     "jq", "diff", "cmp", "sort", "uniq", "cut", "tr", "basename", "dirname",
-    "realpath", "readlink", "which", "type", "tree",
+    "realpath", "readlink", "which", "type", "tree", "actionlint", "yamllint",
 })
+# `add` only stages: it changes the index, never the file. (A `-c filter...` before
+# the subcommand makes tokens[1] an option, so that form is not read-only.)
 _READ_ONLY_GIT = frozenset({"status", "log", "diff", "show", "ls-files", "grep", "blame",
-                            "rev-parse"})
+                            "rev-parse", "add", "check-ignore", "ls-tree"})
 _FIND_ACTIONS = frozenset({"-delete", "-exec", "-execdir", "-ok", "-okdir", "-fprint",
                            "-fprint0", "-fprintf", "-fls"})
 _HARMLESS_REDIRECT = re.compile(r"(?:\d*|&)>>?\s*(?:/dev/null|&\d)")

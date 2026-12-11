@@ -259,7 +259,16 @@ def cmd_sync(args: argparse.Namespace) -> int:
     ledger = AuditLedger(cfg.audit_path)
     while True:
         res = sync.push(ledger, cfg.cloud.url, cfg.cloud.api_key, cfg.cloud.machine_id,
-                        cfg.cloud.batch_size, cfg.cloud.timeout)
+                        cfg.cloud.batch_size, cfg.cloud.timeout,
+                        log_key=cfg.cloud.log_key, log_name=cfg.cloud.log_name)
+        if res.witness_error:
+            print(f"WITNESS FAILED  {res.witness_error}", file=sys.stderr)
+            print("         keep this machine's .receipts.jsonl and .witness.json: they hold "
+                  "the Cloud's signed checkpoints, which are the evidence.", file=sys.stderr)
+            return EXIT_DENIED
+        if res.unchecked and not args.watch:
+            print("note: receipts arrived but were not checked; add the Cloud's log_key "
+                  "(GET /v1/log/key) to [cloud] in config.toml", file=sys.stderr)
         if res.rejected:
             print(f"REFUSED  {res.error}", file=sys.stderr)
             print("         the cloud holds lines this machine's ledger no longer "
@@ -269,7 +278,8 @@ def cmd_sync(args: argparse.Namespace) -> int:
             print(f"warning: {res.error} (will retry)", file=sys.stderr)
         elif res.sent:
             print(f"sent {res.sent} entr{'y' if res.sent == 1 else 'ies'}, "
-                  f"cloud is up to seq {res.up_to_seq} for {cfg.cloud.machine_id}")
+                  f"cloud is up to seq {res.up_to_seq} for {cfg.cloud.machine_id}"
+                  + (f", {res.receipts} receipts checked" if res.receipts else ""))
         elif not args.watch:
             print(f"OK  nothing new, cloud is up to seq {res.up_to_seq}")
         if not args.watch:
@@ -403,7 +413,9 @@ def cmd_guardroom(args: argparse.Namespace) -> int:
         return _install_thin_hook(args, run)
 
     admin_ops = ("resolve", "policy-install")
-    sock = run / ("admin.sock" if args.action in admin_ops else "agent.sock")
+    # With sudo, `card` reads every held action; as a user, only your own agent's.
+    admin = args.action in admin_ops or (args.action == "card" and os.geteuid() == 0)
+    sock = run / ("admin.sock" if admin else "agent.sock")
     message = {"op": "status"}
     if args.action == "pending":
         message = {"op": "pending", "all": args.all}
@@ -416,12 +428,28 @@ def cmd_guardroom(args: argparse.Namespace) -> int:
                    "note": args.note or ""}
     if args.action == "resolve":
         message = {"op": "resolve", "request_id": args.request_id, "outcome": args.outcome,
-                   "approver": args.approver, "note": args.note or ""}
+                   "approver": args.approver or "", "note": args.note or ""}
+        yeses: list = []
+        for path in args.signed_yes or []:
+            data = json.loads(Path(path).read_text(encoding="utf-8"))
+            yeses += data if isinstance(data, list) else [data]
+        if yeses:
+            message["signed_yes"] = yeses
+    if args.action == "card":
+        message = {"op": "pending", "all": True}
     try:
         reply = daemon.request(sock, message)
     except OSError as exc:
         print(f"cannot reach the guard room at {sock}: {exc}", file=sys.stderr)
         return EXIT_ERROR
+    if args.action == "card" and reply.get("ok"):
+        item = next((i for i in reply.get("pending", []) if i["request_id"] == args.request_id),
+                    None)
+        if item is None or not item.get("card"):
+            print("no open escalation with a card under that id", file=sys.stderr)
+            return EXIT_ERROR
+        print(json.dumps({"card": item["card"], "card_digest": item["card_digest"]}, indent=2))
+        return EXIT_OK
     if args.action == "pending" and reply.get("ok"):
         items = reply.get("pending", [])
         if not items:
@@ -434,7 +462,14 @@ def cmd_guardroom(args: argparse.Namespace) -> int:
             flag = "WAITING " if item.get("waiting_now") else "        "
             print(f"{flag}{item['request_id']}  {item['rule']:<28} {item['caller']:<10} "
                   f"{item['action'][:120]}")
-        if items:
+        if any(i.get("card") for i in items):
+            print("\nthese need a signed yes: save the card, sign it on the approver's own "
+                  "device, then send the signature:\n"
+                  "  trustgate-admin guardroom card --prod REQUEST_ID > card.json\n"
+                  "  trustgate sign-card card.json --key YOUR_KEY --name YOUR_NAME -o yes.json\n"
+                  "  sudo trustgate-admin guardroom resolve --prod REQUEST_ID approved "
+                  "--signed-yes yes.json")
+        elif items:
             print("\napprove or deny with:\n  sudo trustgate-admin guardroom resolve --prod "
                   "REQUEST_ID approved|denied --approver \"Your Name\"")
         return EXIT_OK
@@ -627,6 +662,279 @@ def _packaged_policy(name: str) -> Path:
     return Path(__file__).resolve().parents[1] / "policies" / name
 
 
+def cmd_cosign(args: argparse.Namespace) -> int:
+    """Run a second witness: co-sign the Cloud's checkpoint if it only grew.
+
+    Exits 2 on a fork (the Cloud offered a log that does not extend the one
+    this witness signed before). The two conflicting signed notes are kept in
+    the state folder; they are the evidence.
+    """
+    import time
+
+    from trustgate.core import sync
+    from trustgate.core.cosign import Cosigner, run_once
+    from trustgate.core.receipts import DEFAULT_LOG_NAME
+
+    state = Path(args.state or Path.home() / ".trustgate" / "witness").expanduser()
+    log_name = args.log_name or DEFAULT_LOG_NAME
+    if args.show_key:
+        if not args.log_key:
+            print("error: --log-key is required", file=sys.stderr)
+            return EXIT_ERROR
+        print(Cosigner(state, args.name, args.log_key, log_name).public_b64)
+        return EXIT_OK
+    api_key = os.environ.get("TRUSTGATE_CLOUD_KEY", "")
+    if not (args.url and args.log_key and api_key):
+        print("error: need --url, --log-key and TRUSTGATE_CLOUD_KEY (a reviewer key) in the "
+              "environment", file=sys.stderr)
+        return EXIT_ERROR
+    witness = Cosigner(state, args.name, args.log_key, log_name)
+    while True:
+        res = run_once(witness, args.url, api_key, sync.urllib_transport)
+        if res.fork:
+            print(f"FORK  {res.error}", file=sys.stderr)
+            print(f"      both signed checkpoints kept in {res.evidence}", file=sys.stderr)
+            return EXIT_DENIED
+        if res.error:
+            print(f"error: {res.error}", file=sys.stderr)
+            if not args.watch:
+                return EXIT_ERROR
+        elif not res.unchanged:
+            print(f"co-signed tree size {res.size}")
+        if not args.watch:
+            return EXIT_OK
+        time.sleep(max(args.watch, 1.0))
+
+
+def _day(value: str | None, end_of_day: bool) -> float | None:
+    from datetime import datetime
+
+    if not value:
+        return None
+    try:
+        day = datetime.strptime(value, "%Y-%m-%d").replace(tzinfo=UTC)
+    except ValueError:
+        print(f"error: dates look like 2026-09-01 (got {value!r})", file=sys.stderr)
+        raise SystemExit(EXIT_ERROR) from None
+    if end_of_day:
+        day = day.replace(hour=23, minute=59, second=59)
+    return day.timestamp()
+
+
+def cmd_bundle(args: argparse.Namespace) -> int:
+    """Pack the evidence a stranger needs into one file (see core/bundle.py).
+
+    With `--state` (or `--prod`), reads the guard room's own folder: the log,
+    the receipts, the kept policies and requests, and the machine key. That
+    folder is private to the daemon's user, so run this with sudo.
+    """
+    from trustgate.core import bundle, sync
+    from trustgate.core.config import Config
+
+    state = None
+    if args.prod or args.state:
+        state = Path(args.state) if args.state else prod_dirs()[0]
+    cfg_file = state / "config.toml" if state and (state / "config.toml").is_file() else None
+    cfg = Config.load(cfg_file)
+    ledger_path = Path(args.audit) if args.audit else (
+        state / "audit.jsonl" if state else Path(cfg.audit_path))
+    if not ledger_path.is_file():
+        print(f"error: no ledger at {ledger_path}", file=sys.stderr)
+        return EXIT_ERROR
+
+    keys: dict[str, str] = {}
+    signing_key = state / "machine.key" if state else None
+    if signing_key is not None and signing_key.is_file():
+        from trustgate.core.signing import Signer
+
+        signer = Signer.load_or_create(signing_key)
+        keys[signer.key_id] = signer.public_b64
+
+    cosigned: list[dict] = []
+    if not args.no_cloud and cfg.cloud.url:
+        api_key = cfg.cloud.api_key
+        if not api_key and state and (state / "cloud.key").is_file():
+            api_key = (state / "cloud.key").read_text(encoding="utf-8").strip()
+        if api_key:
+            cosigned, problem = bundle.fetch_cosigned(cfg.cloud.url, api_key, ledger_path,
+                                                      sync.urllib_transport)
+            if problem:
+                print(f"note: {problem}", file=sys.stderr)
+
+    res = bundle.make(
+        ledger_path, args.out, state_dir=state,
+        since=_day(args.since, False), until=_day(args.until, True),
+        public_keys=keys, log_name=cfg.cloud.log_name, log_key=cfg.cloud.log_key,
+        cosigned=cosigned,
+    )
+    print(f"wrote {res.path}: {res.entries} entries, {res.receipts} receipts, "
+          f"{res.policies} policies, {res.requests} requests kept for replay, "
+          f"{res.cosigned} co-signed checkpoints")
+    if res.requests_withheld:
+        print(f"note: {res.requests_withheld} requests held a secret and were left out",
+              file=sys.stderr)
+    for note in res.notes:
+        print(f"note: {note}", file=sys.stderr)
+    for key_id, public in keys.items():
+        print(f"machine key {key_id}: {public}")
+    if keys:
+        print("give the reader these keys another way (not inside the bundle)")
+    return EXIT_OK if res.entries else EXIT_ERROR
+
+
+def cmd_verify_bundle(args: argparse.Namespace) -> int:
+    """Check a bundle offline. Exit 0 if no check failed, 2 if one did."""
+    import base64
+
+    from trustgate.core import verify_bundle as vb
+    from trustgate.core.signing import key_id_for
+
+    def pairs(items, what):
+        out = {}
+        for item in items or []:
+            name, sep, key = item.partition("=")
+            if not sep or not name:
+                print(f"error: {what} must be NAME=KEY", file=sys.stderr)
+                raise SystemExit(EXIT_ERROR)
+            out[name] = key
+        return out
+
+    machine = {}
+    for key in args.machine_key or []:
+        machine[key_id_for(base64.b64decode(key))] = key
+    try:
+        heads = [Path(h).read_text(encoding="utf-8") for h in args.head or []]
+        report = vb.verify(args.bundle, machine_keys=machine,
+                           log_keys=pairs(args.log_key, "--log-key"),
+                           witnesses=pairs(args.witness, "--witness"), heads=heads)
+    except vb.BundleError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return EXIT_ERROR
+    print(vb.to_json(report) if args.json else vb.to_text(report), end="")
+    return EXIT_OK if report.ok else EXIT_DENIED
+
+
+def cmd_fetch_head(args: argparse.Namespace) -> int:
+    """The auditor's own question to the witness: what is this machine's last line?
+
+    Run by the auditor with their own reviewer key (TRUSTGATE_CLOUD_KEY), not
+    taken from the bundle's maker. The note is checked again by verify-bundle.
+    """
+    import os
+    from urllib.parse import quote
+
+    from trustgate.core.sync import urllib_transport
+
+    key = os.environ.get("TRUSTGATE_CLOUD_KEY", "")
+    if not key:
+        print("error: set TRUSTGATE_CLOUD_KEY to a reviewer key", file=sys.stderr)
+        return EXIT_ERROR
+    status, body = urllib_transport(
+        "GET", f"{args.url.rstrip('/')}/v1/log/head?machine={quote(args.machine)}", None,
+        {"Authorization": f"Bearer {key}"}, 10.0)
+    if status != 200 or "note" not in body:
+        print(f"error: the Cloud answered {status}: {body.get('detail', body)}", file=sys.stderr)
+        return EXIT_ERROR
+    if args.out:
+        Path(args.out).write_text(body["note"], encoding="utf-8")
+        print(f"head for {args.machine} (seq {body.get('seq')}) written to {args.out}")
+    else:
+        print(body["note"], end="")
+    return EXIT_OK
+
+
+def cmd_approver_key(args: argparse.Namespace) -> int:
+    """Make (or show) an approver's ed25519 key, and print the policy lines for it.
+
+    For a reviewer without a passkey. Run it on the reviewer's own device: a
+    key the agent's OS user can read lets the agent approve itself.
+    """
+    from trustgate.core.signing import Signer
+
+    signer = Signer.load_or_create(Path(args.key).expanduser())
+    print(f"# add under `approvers:` in the policy\n{args.name}:\n  type: ed25519\n"
+          f"  public_key: \"{signer.public_b64}\"")
+    return EXIT_OK
+
+
+def cmd_sign_card(args: argparse.Namespace) -> int:
+    """Show an effect card to a person and, if they say yes, sign it."""
+    from trustgate.core import signed_yes as sy
+    from trustgate.core.signing import Signer
+
+    data = json.loads(Path(args.card).read_text(encoding="utf-8"))
+    card, digest = data.get("card") or {}, str(data.get("card_digest", ""))
+    if sy.card_digest(card) != digest:
+        print("error: this card does not match its hash; do not sign it", file=sys.stderr)
+        return EXIT_DENIED
+    import time
+
+    left = (int(card.get("expires_ms", 0)) - int(time.time() * 1000)) // 1000
+    print("You are approving exactly this action:\n")
+    for label, key in (("machine", "machine"), ("tool", "tool"), ("action", "action"),
+                       ("rules", "rules"), ("action hash", "action_digest"),
+                       ("policy", "policy_digest"), ("request", "request_id")):
+        print(f"  {label:<12} {card.get(key)}")
+    print(f"  {'expires':<12} in {left} s" if left > 0 else "  expires      ALREADY EXPIRED")
+    print(f"  {'needs':<12} {card.get('need')} of {', '.join(card.get('approvers') or [])}\n")
+    if card.get("hidden_chars"):
+        print(f"WARNING: this action is {card.get('action_chars')} characters long and the "
+              f"card hides {card['hidden_chars']} in the middle. Read the whole action "
+              "before you sign; the signature covers all of it.\n")
+    if args.name not in (card.get("approvers") or []):
+        print(f"error: {args.name} may not approve this card", file=sys.stderr)
+        return EXIT_DENIED
+    if not args.yes and input("Sign it? [y/N] ").strip().lower() not in ("y", "yes"):
+        print("not signed")
+        return EXIT_DENIED
+    signer = Signer.load_or_create(Path(args.key).expanduser())
+    yes = sy.sign_ed25519(digest, args.name, signer._key)
+    text = json.dumps(yes, indent=2)
+    if args.out:
+        Path(args.out).write_text(text + "\n", encoding="utf-8")
+        print(f"signed yes written to {args.out}")
+    else:
+        print(text)
+    return EXIT_OK
+
+
+def cmd_sandbox_config(args: argparse.Namespace) -> int:
+    """Print Claude Code sandbox settings that fence the agent by the policy."""
+    from trustgate.core import fence
+    from trustgate.core.constitution import Constitution, ConstitutionError
+
+    path = Path(args.constitution).expanduser()
+    try:
+        constitution = Constitution.from_yaml(path.read_text(encoding="utf-8"))
+    except (OSError, ConstitutionError) as exc:
+        print(f"error: cannot read the policy: {exc}", file=sys.stderr)
+        return EXIT_ERROR
+    port, desk_hosts, token_files = args.key_desk_port, list(args.desk_host or []), []
+    if args.guardroom_config:
+        from urllib.parse import urlparse
+
+        from trustgate.core.config import Config
+
+        desk = Config.load(args.guardroom_config).keydesk
+        port = port or desk.port or None
+        for route in desk.routes.values():
+            desk_hosts.append(urlparse(route.upstream).hostname or "")
+            token_files.append(route.token_file)
+    result = fence.build(constitution, policy_path=path, allow_hosts=args.allow_host or [],
+                         key_desk_port=port, desk_hosts=[h for h in desk_hosts if h],
+                         token_files=token_files)
+    text = json.dumps(result.settings, indent=2) + "\n"
+    if args.out:
+        Path(args.out).write_text(text, encoding="utf-8")
+        print(f"wrote {args.out}. Put it in Claude Code's managed settings folder "
+              "(owned by root) so the agent cannot change it.", file=sys.stderr)
+    else:
+        sys.stdout.write(text)
+    for warning in result.warnings:
+        print(f"WARNING: {warning}", file=sys.stderr)
+    return EXIT_OK
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="trustgate",
@@ -670,6 +978,77 @@ def build_parser() -> argparse.ArgumentParser:
     p_sync.add_argument("--watch", type=float, metavar="SECONDS",
                         help="keep running, syncing every N seconds")
     p_sync.set_defaults(func=cmd_sync)
+
+    p_cosign = sub.add_parser(
+        "cosign", help="second witness: co-sign the Cloud's checkpoint if it only grew")
+    p_cosign.add_argument("--url", help="TrustGate Cloud URL")
+    p_cosign.add_argument("--name", required=True, help="this witness's key name, no spaces")
+    p_cosign.add_argument("--log-key", help="the Cloud's log key (GET /v1/log/key)")
+    p_cosign.add_argument("--log-name", help="the Cloud's log name")
+    p_cosign.add_argument("--state", help="folder for this witness's key and memory")
+    p_cosign.add_argument("--watch", type=float, metavar="SECONDS",
+                          help="keep running, checking every N seconds")
+    p_cosign.add_argument("--show-key", action="store_true",
+                          help="print this witness's public key and exit")
+    p_cosign.set_defaults(func=cmd_cosign)
+
+    p_ak = sub.add_parser("approver-key", help="make an approver's ed25519 key (no passkey)")
+    p_ak.add_argument("--key", required=True, help="key file, kept on the approver's device")
+    p_ak.add_argument("--name", required=True, help="the approver's name in the policy")
+    p_ak.set_defaults(func=cmd_approver_key)
+
+    p_sc = sub.add_parser("sign-card", help="read an effect card and sign it: a signed yes")
+    p_sc.add_argument("card", help="card JSON from `guardroom card`")
+    p_sc.add_argument("--key", required=True, help="your approver key file")
+    p_sc.add_argument("--name", required=True, help="your name in the policy")
+    p_sc.add_argument("-o", "--out", help="write the signed yes here")
+    p_sc.add_argument("-y", "--yes", action="store_true", help="do not ask")
+    p_sc.set_defaults(func=cmd_sign_card)
+
+    p_bundle = sub.add_parser("bundle", help="pack the evidence for an offline check")
+    p_bundle.add_argument("-a", "--audit", help="path to the audit ledger JSONL")
+    p_bundle.add_argument("--state", help="guard room state folder")
+    p_bundle.add_argument("--prod", action="store_true", help="the installed guard room")
+    p_bundle.add_argument("--since", metavar="YYYY-MM-DD", help="start of the period")
+    p_bundle.add_argument("--until", metavar="YYYY-MM-DD", help="end of the period")
+    p_bundle.add_argument("--no-cloud", action="store_true",
+                          help="do not ask the Cloud for second-witness checkpoints")
+    p_bundle.add_argument("-o", "--out", default="evidence.tgz", help="file to write")
+    p_bundle.set_defaults(func=cmd_bundle)
+
+    p_vb = sub.add_parser("verify-bundle", help="check an evidence bundle offline")
+    p_vb.add_argument("bundle", help="the .tgz file")
+    p_vb.add_argument("--machine-key", action="append", help="machine public key; repeatable")
+    p_vb.add_argument("--log-key", action="append", metavar="NAME=KEY",
+                      help="the witness log's name and public key")
+    p_vb.add_argument("--witness", action="append", metavar="NAME=KEY",
+                      help="a second witness you trust; repeatable")
+    p_vb.add_argument("--head", action="append", metavar="FILE",
+                      help="a head note you fetched from the witness yourself "
+                           "(`trustgate fetch-head`); settles a cut or rewritten tail")
+    p_vb.add_argument("--json", action="store_true", help="print JSON")
+
+    p_fh = sub.add_parser("fetch-head", help="ask the witness for a machine's last line, signed")
+    p_fh.add_argument("--url", required=True, help="the Cloud's address")
+    p_fh.add_argument("--machine", required=True, help="the machine's name")
+    p_fh.add_argument("-o", "--out", help="write the head note here")
+    p_fh.set_defaults(func=cmd_fetch_head)
+
+    p_sb = sub.add_parser("sandbox-config",
+                          help="Claude Code sandbox settings that fence the agent by the policy")
+    p_sb.add_argument("-c", "--constitution", required=True, help="the policy YAML")
+    p_sb.add_argument("--allow-host", action="append",
+                      help="a host the agent may reach directly (repeat; *.example.com works)")
+    p_sb.add_argument("--key-desk-port", type=int, default=None,
+                      help="let the agent reach the key desk on 127.0.0.1 at this port")
+    p_sb.add_argument("--desk-host", action="append",
+                      help="a host the key desk serves; warns if it is also allowed directly")
+    p_sb.add_argument("--guardroom-config",
+                      help="the guard room's config: takes the key desk port, hosts and token "
+                           "files from it")
+    p_sb.add_argument("-o", "--out", help="write the settings here")
+    p_sb.set_defaults(func=cmd_sandbox_config)
+    p_vb.set_defaults(func=cmd_verify_bundle)
 
     p_pending = sub.add_parser(
         "pending", help="list escalations that no human has answered"
@@ -726,7 +1105,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_res = gr_cmd("resolve", "approve or deny a held action (admin socket)")
     p_res.add_argument("request_id", help="the escalation's request id")
     p_res.add_argument("outcome", choices=["approved", "denied"])
-    p_res.add_argument("--approver", required=True, help="your name")
+    p_res.add_argument("--approver", help="your name (enough only where no signed yes "
+                       "is needed, and for a denial)")
+    p_res.add_argument("--signed-yes", action="append", metavar="FILE",
+                       help="a signed yes from `trustgate sign-card`; repeatable")
+    p_card = gr_cmd("card", "print the effect card of a held action, to sign it")
+    p_card.add_argument("request_id", help="the escalation's request id")
     p_res.add_argument("--note", help="a note kept in the log")
     p_pol = gr_cmd("policy-install", "replace the policy (admin socket)")
     p_pol.add_argument("--policy", required=True, help="the new policy file")

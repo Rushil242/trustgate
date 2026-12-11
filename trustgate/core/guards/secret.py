@@ -85,7 +85,11 @@ def _redact_in_context(text: str) -> str:
 # (it matches phone numbers, order ids, epoch timestamps), so candidates are
 # length-checked against real card lengths and Luhn-verified.
 # See DEVIATIONS.md #3.
-_CARD_CANDIDATE = re.compile(r"(?<![\d.-])(?:\d[ -]?){12,18}\d(?![\d.-])")
+# The number must stand alone: no letter, digit, underscore or hyphen touching
+# either end, so a slice of a UUID or a hex id (`a165-2973204552d3`) is not a card.
+# A dot touching it only counts when a digit is on its other side (a version or
+# decimal number); a full stop ending a sentence is fine.
+_CARD_CANDIDATE = re.compile(r"(?<![\w-])(?<!\d\.)(?:\d[ -]?){12,18}\d(?![\w-]|\.\d)")
 
 # Secret kinds that are credentials rather than personal data. Only these make
 # the guard act on an action; an email address in a commit message is not a

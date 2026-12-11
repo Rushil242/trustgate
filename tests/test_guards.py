@@ -276,3 +276,19 @@ class TestSupplyChainGuard:
         (root / ".trustgate" / "approved.json").write_text("{ not json")
 
         assert diff_against_manifest(root), "a corrupt manifest must approve nothing"
+
+
+def test_a_uuid_is_never_mistaken_for_a_card_number():
+    import uuid
+
+    from trustgate.core.guards.secret import detect, redact
+
+    # Found by a flaky bundle test: about 1 random UUID in 300 held a Luhn-valid run.
+    assert "card" not in detect("1c57125c-f0f0-4361-a165-2973204552d3")
+    assert "card" not in detect("63e86796-5902-4274-9da2-dacf99291723")
+    for _ in range(5000):
+        u = str(uuid.uuid4())
+        assert redact(u) == u, u
+    for card in ("4111 1111 1111 1111", "4111-1111-1111-1111", "card: 4111111111111111.",
+                 "(5500005555555559)", "pay 378282246310005 now"):
+        assert "card" in detect(card), card

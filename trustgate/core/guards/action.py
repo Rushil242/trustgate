@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import os
 import re
+import shlex
 import sys
 from pathlib import Path
 
@@ -39,6 +40,7 @@ from trustgate.core.models import (
     effect_to_verdict,
 )
 from trustgate.core.normalize import (
+    _OPERATORS,
     PATH_PARAM_KEYS,
     extract_paths,
     glob_could_match,
@@ -144,6 +146,16 @@ SELF_APPROVING_COMMANDS: frozenset[str] = frozenset(
 )
 
 
+def self_markers(policy_source: str) -> list[str]:
+    """The names that mean "TrustGate's own files" on this machine.
+
+    They depend on the machine (the policy path, TRUSTGATE_HOME, the venv the
+    gate runs from), so the guard room records them as a fact with each
+    request, and a replay elsewhere uses the recorded list.
+    """
+    return _self_markers(policy_source)
+
+
 def _self_markers(policy_source: str) -> list[str]:
     markers = list(SELF_MARKERS)
     home = os.environ.get("TRUSTGATE_HOME")
@@ -156,7 +168,8 @@ def _self_markers(policy_source: str) -> list[str]:
     return [m.lower() for m in markers if m]
 
 
-def touches_trustgate(req: ActionRequest, policy_source: str = "") -> str:
+def touches_trustgate(req: ActionRequest, policy_source: str = "",
+                      markers: list[str] | None = None) -> str:
     """What part of TrustGate itself this action could change, or "".
 
     Built in, not policy: a gate whose own files are writable by the thing it
@@ -185,7 +198,7 @@ def touches_trustgate(req: ActionRequest, policy_source: str = "") -> str:
         if req.action.type is ActionType.file_write:
             text += "\n" + (req.action.raw or "")  # the hook puts the target path here
     text = text.lower()
-    for marker in _self_markers(policy_source):
+    for marker in markers if markers is not None else _self_markers(policy_source):
         if marker in text:
             return marker
 
@@ -244,6 +257,197 @@ def protected_tokens(command: str) -> list[str]:
     return hits
 
 
+# SSH clients whose `-i` takes a login key. They use the key to sign a login;
+# they never print it or send it. A key path used ONLY that way is not a secret
+# read. The check is strict on purpose: anything it does not fully understand
+# (quotes inside the path, globs, a shell function named ssh, an exported
+# variable, an option that runs a local program) keeps the block.
+# Not rsync: its `-i` means --itemize-changes, so `rsync -i KEY host:` uploads KEY.
+SSH_CLIENTS: frozenset[str] = frozenset({"ssh", "scp", "sftp"})
+_SSH_WRAPPERS: frozenset[str] = frozenset({"sudo", "command", "nohup"})
+# Option letters that take a value, per client (OpenSSH man pages).
+_SSH_ARG_FLAGS = {
+    "ssh": set("BbcDEeFIiJLlmOoPpQRSWw"),
+    "scp": set("cDFiJloPSX"),
+    "sftp": set("BbcDFiJloPRSsX"),
+}
+# Options that make the client run or load a local program or file of the
+# caller's choosing (config file, ssh/sftp program, batch file, PKCS#11 library).
+_SSH_BAD_FLAGS = {"ssh": set("FI"), "scp": set("FSD"), "sftp": set("FSDb")}
+# The only -o settings allowed; others (ProxyCommand, LocalCommand, Match exec,
+# KnownHostsCommand, PKCS11Provider, SecurityKeyProvider, Include...) can run code.
+_SAFE_SSH_OPTIONS: frozenset[str] = frozenset({
+    "stricthostkeychecking", "userknownhostsfile", "connecttimeout", "serveraliveinterval",
+    "serveralivecountmax", "batchmode", "identitiesonly", "identityfile", "loglevel", "port",
+    "user", "compression", "connectionattempts", "passwordauthentication", "requesttty",
+    "exitonforwardfailure", "hostkeyalgorithms", "pubkeyacceptedkeytypes",
+    "pubkeyacceptedalgorithms", "addkeystoagent", "tcpkeepalive", "checkhostip",
+    "updatehostkeys", "hostname", "forwardagent", "globalknownhostsfile",
+})
+_VAR_REF = re.compile(r"^\$\{?([A-Za-z_]\w*)\}?$")
+_ASSIGN = re.compile(r"^([A-Za-z_]\w*)=(.*)$", re.S)
+# Shell features that can make `ssh` mean something else or reach a variable
+# without naming it: functions, aliases, PATH changes, exports, indirection, eval.
+_SHELL_TRICKS = re.compile(
+    r"\w\s*\(\s*\)\s*\{|\bfunction\s|\balias\s|\bPATH=|\bexport\s|\bdeclare\s|\btypeset\s|"
+    r"\$\{!|\beval\s|\bsource\s|(^|[;&|(\s])\.\s|(^|[;&|(\s])env\s|\bprintenv\b|"
+    r"\bset\s+(-\w*a|-o\s+allexport)|\$\{?_\b|\$'"
+)
+# Programs that can rebuild the key's path from pieces (`open("x.p"+"em")`).
+_CODE_RUNNERS = re.compile(
+    r"^(python[0-9.]*|pypy[0-9.]*|perl|ruby|node|nodejs|deno|bun|php|lua|awk|gawk|mawk|"
+    r"sed|bash|sh|zsh|ksh|dash|fish|osascript|tclsh|expect)$"
+)
+# Programs that sweep up files the command never names (`tar cf - .`, `cp -r`).
+_SWEEPERS: frozenset[str] = frozenset({
+    "tar", "zip", "cp", "mv", "rsync", "find", "xargs", "cpio", "pax", "ditto", "git", "docker",
+})
+_GLOB = re.compile(r"[*?\[]|(?<!\$)\{")
+
+
+def _ssh_key_args(client: str, args: list[str]) -> list[str] | None:
+    """Login-key values from one ssh/scp/sftp call; None if it uses a risky option."""
+    takes, bad = _SSH_ARG_FLAGS[client], _SSH_BAD_FLAGS[client]
+    keys: list[str] = []
+    n, seen_host = 0, False
+    while n < len(args):
+        tok = args[n]
+        n += 1
+        if tok == "--":
+            break
+        if not tok.startswith("-") or tok == "-":
+            if client != "ssh":
+                break  # scp and sftp stop reading options at the first file or host
+            if seen_host:
+                break  # the rest is the remote command
+            seen_host = True
+            continue
+        letters = tok[1:]
+        for k, ch in enumerate(letters):
+            if ch in bad:
+                return None
+            if ch in takes:
+                value = letters[k + 1:]
+                if not value:
+                    if n >= len(args):
+                        return None
+                    value = args[n]
+                    n += 1
+                if ch == "i":
+                    keys.append(value)
+                elif ch == "o":
+                    name, _, val = value.partition("=")
+                    name = name.strip().lower()
+                    if " " in name or name not in _SAFE_SSH_OPTIONS:
+                        return None
+                    if name == "identityfile":
+                        keys.append(val)
+                break
+    return keys
+
+
+def _segments(command: str) -> list[list[str]] | None:
+    """Simple commands of `command`, split on operators outside quotes; None if unparsable."""
+    lexer = shlex.shlex(command.replace("\n", ";"), posix=True, punctuation_chars=True)
+    lexer.whitespace_split = True
+    out: list[list[str]] = [[]]
+    try:
+        for tok in lexer:
+            if tok and set(tok) <= set("();<>|&"):
+                out.append([])
+            else:
+                out[-1].append(tok)
+    except ValueError:
+        return None
+    return [seg for seg in out if seg]
+
+
+def _login_key_args(command: str) -> list[str] | None:
+    """Login keys of the ssh-family calls in `command`; None if one is risky."""
+    keys: list[str] = []
+    for tokens in _segments(command) or [None]:
+        if tokens is None:
+            return None
+        i = 0
+        while i < len(tokens) and (_ASSIGN.match(tokens[i]) or tokens[i] in _SSH_WRAPPERS):
+            i += 1
+        if i < len(tokens) and tokens[i] == "timeout":
+            i += 1
+            while i < len(tokens) and tokens[i].startswith("-"):
+                i += 1
+            i += 1  # the duration
+        if i >= len(tokens):
+            continue
+        prog = tokens[i]
+        client = os.path.basename(prog)
+        if client not in SSH_CLIENTS:
+            continue
+        if "/" in prog and os.path.dirname(prog) not in ("/usr/bin", "/bin"):
+            return None
+        found = _ssh_key_args(client, tokens[i + 1:])
+        if found is None:
+            return None
+        keys += found
+    return keys
+
+
+def _used_only_as_login_key(command: str, path: str) -> bool:
+    """Whether every mention of `path` in the command is an ssh login key.
+
+    The path must be spelled the same in the raw text and in the parsed words
+    (no quotes or backslashes inside it), every word naming it must be a login
+    key or one plain assignment, and every use of that variable must be a login
+    key too. No globs, file-sweeping programs or shell tricks anywhere.
+    """
+    if "=" in path:
+        path = path.split("=", 1)[1]
+    path = path.lstrip("@<>=&")
+    if not path or _SHELL_TRICKS.search(command):
+        return False
+    keys = _login_key_args(command)
+    if not keys:
+        return False
+    # shell_tokens (which found `path`) blanks out operator characters even
+    # inside quotes, so compare keys and raw text in that same flattened form.
+    keys = [_OPERATORS.sub(" ", k) for k in keys]
+    flat = _OPERATORS.sub(" ", command)
+    tokens = shell_tokens(command)
+    if invoked_utilities(command) & _SWEEPERS:
+        return False
+    if any(_GLOB.search(t) and not re.search(r"\s", t) for t in tokens):
+        return False
+    if any(_CODE_RUNNERS.match(u) for u in invoked_utilities(command)):
+        return False
+    # A word that mixes a variable with other text can spell the key's path
+    # without naming it (`x.p${U}em`, `$D/deploy.pem`); only bare `$NAME` is fine.
+    if any("$" in t and not re.search(r"\s", t) and not _VAR_REF.match(t) for t in tokens):
+        return False
+    names: set[str] = set()
+    naming = 0
+    for tok in tokens:
+        if path not in tok:
+            continue
+        naming += 1
+        m = _ASSIGN.match(tok)
+        if tok == path:
+            continue
+        if m and m.group(2) == path and m.group(1).lower() != "identityfile":
+            names.add(m.group(1))
+        elif tok.lower() in (f"-i{path}", f"-oidentityfile={path}", f"identityfile={path}"):
+            continue
+        else:
+            return False
+    direct = sum(1 for k in keys if k == path)
+    if naming == 0 or flat.count(path) != naming or naming != direct + len(names):
+        return False
+    for name in names:
+        as_key = sum(1 for k in keys if (m := _VAR_REF.match(k)) and m.group(1) == name)
+        bare = len(re.findall(r"(?<![\w])" + name + r"(?![\w])", command))
+        if as_key == 0 or bare != as_key + 1:
+            return False
+    return True
+
+
 def reads_secret_file(command: str) -> tuple[bool, str]:
     """Whether a shell command discloses a protected file. Returns (hit, path).
 
@@ -254,7 +458,7 @@ def reads_secret_file(command: str) -> tuple[bool, str]:
     if not command:
         return False, ""
 
-    hits = protected_tokens(command)
+    hits = [h for h in protected_tokens(command) if not _used_only_as_login_key(command, h)]
     if not hits:
         return False, ""
 
@@ -291,10 +495,26 @@ def _match_detail(principle, req: ActionRequest) -> str:
     return f" (this action touches {hits[0]})" if hits else ""
 
 
+MAX_CHECKED_CHARS = 64_000
+"""Longest action text the rules read. Shell parsing (shlex) slows down with the
+square of the length: 0.4 MB took 5 s and 5 MB took minutes, long enough for
+the host to give up on the hook and run the tool anyway (study E9). A longer
+action is not parsed at all; it goes to a person."""
+
+
 class ActionGuard(BaseGuard):
     name = "action"
+    self_markers: list[str] | None = None
+    """Set by a replay to the markers recorded when the decision was made."""
 
     def check(self, req: ActionRequest) -> GuardResult:
+        size = len(req.action.raw or "")
+        if size > MAX_CHECKED_CHARS:
+            return GuardResult(verdict=Verdict.escalate, reasons=[Reason(
+                guard=self.name, rule_id="too-large-to-check",
+                message=(f"Built-in rule: this action is {size:,} characters long, more than "
+                         f"the {MAX_CHECKED_CHARS:,} the rules read, so a person must look"),
+                severity="high")])
         reasons: list[Reason] = []
         verdict = Verdict.allow
 
@@ -312,7 +532,7 @@ class ActionGuard(BaseGuard):
 
         verdict, reasons = self._apply_builtins(req, verdict, reasons)
 
-        hit = touches_trustgate(req, getattr(self.c, "source", ""))
+        hit = touches_trustgate(req, getattr(self.c, "source", ""), self.self_markers)
         if hit:
             reasons.append(
                 Reason(

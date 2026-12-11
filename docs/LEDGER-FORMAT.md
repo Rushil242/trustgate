@@ -41,6 +41,13 @@ TrustGate itself.
 
 ## Kinds
 
-`decision` (the gate's verdict on one action) and `resolution` (how an
-escalation was answered). Field meanings are documented on `AuditEntry` and
-`ResolutionEntry` in `trustgate/core/models.py`.
+| Kind | What it records | Model in `trustgate/core/models.py` |
+|---|---|---|
+| `decision` | the gate's verdict on one action | `AuditEntry` |
+| `resolution` | how an escalation was answered | `ResolutionEntry` |
+| `policy_change` | the policy in force changed, and who changed it | `PolicyChangeEntry` |
+| `alive` | a heartbeat: the gate was running | `AliveEntry` |
+| `effect` | what a key desk request did after it was forwarded | `EffectEntry` |
+
+A reader that meets a kind it does not know should keep it in the chain (it
+is hashed and signed like any other line) and skip it otherwise.

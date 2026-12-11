@@ -129,6 +129,10 @@ class CloudConfig:
     api_key: str = ""
     batch_size: int = 200
     timeout: float = 5.0
+    log_key: str = ""
+    """The Cloud's public log key (base64 Ed25519), from GET /v1/log/key. Public,
+    so it may sit in the TOML file. With it, every receipt is checked."""
+    log_name: str = "trustgate.cloud/log"
 
     @property
     def enabled(self) -> bool:
@@ -144,12 +148,63 @@ class CloudConfig:
 
 
 @dataclass
+class WitnessConfig:
+    """The receipt rule: does an action wait for a witness before it runs?
+
+    * `off`: no waiting. Entries go to the Cloud when the syncer gets to them.
+    * `budget`: allow while at most `budget_entries` entries, for at most
+      `budget_seconds`, are waiting for a receipt. Past that, ask a person.
+    * `required`: no receipt, no action. An allow is answered only after the
+      Cloud returned a receipt for that very entry. If the Cloud is down, deny.
+
+    Only the guard room daemon applies this; it is the one process that both
+    writes the log and talks to the Cloud.
+    """
+
+    mode: str = "off"
+    budget_entries: int = 50
+    budget_seconds: float = 60.0
+    sync_interval: float = 5.0
+    heartbeat_seconds: float = 60.0
+    """The daemon writes a signed `alive` entry this often. 0 turns it off."""
+
+    @property
+    def active(self) -> bool:
+        return self.mode in ("budget", "required")
+
+
+@dataclass
+class KeyDeskRoute:
+    """One API behind the key desk. The token file is read on every request
+    and never written to the log; it must be readable only by the guard room."""
+
+    upstream: str
+    token_file: str
+    header: str = "Authorization"
+    prefix: str = "Bearer "
+
+
+@dataclass
+class KeyDeskConfig:
+    """The key desk: the agent calls http://127.0.0.1:<port>/<route>/..., the
+    desk checks the request like any action, adds the real token and forwards.
+    `port = 0` (the default) means no desk."""
+
+    port: int = 0
+    routes: dict[str, KeyDeskRoute] = field(default_factory=dict)
+    max_body: int = 1_000_000
+    timeout: float = 30.0
+
+
+@dataclass
 class Config:
     constitution_path: str = "trustgate.constitution.yaml"
     audit_path: str = field(default_factory=lambda: str(DEFAULT_HOME / "audit.jsonl"))
     judge: JudgeConfig = field(default_factory=JudgeConfig)
     approval: ApprovalConfig = field(default_factory=ApprovalConfig)
     cloud: CloudConfig = field(default_factory=CloudConfig)
+    witness: WitnessConfig = field(default_factory=WitnessConfig)
+    keydesk: KeyDeskConfig = field(default_factory=KeyDeskConfig)
     verbose: bool = False
 
     @classmethod
@@ -187,11 +242,44 @@ class Config:
         if isinstance(cloud, dict):
             self.cloud.url = str(cloud.get("url", self.cloud.url)).rstrip("/")
             self.cloud.machine = str(cloud.get("machine", self.cloud.machine))
+            self.cloud.log_key = str(cloud.get("log_key", self.cloud.log_key))
+            self.cloud.log_name = str(cloud.get("log_name", self.cloud.log_name))
             try:
                 self.cloud.batch_size = int(cloud.get("batch_size", self.cloud.batch_size))
                 self.cloud.timeout = float(cloud.get("timeout", self.cloud.timeout))
             except (TypeError, ValueError):
                 pass
+
+        witness = data.get("witness", {})
+        if isinstance(witness, dict):
+            mode = str(witness.get("mode", self.witness.mode)).lower()
+            self.witness.mode = mode if mode in ("off", "budget", "required") else "required"
+            try:
+                self.witness.budget_entries = int(
+                    witness.get("budget_entries", self.witness.budget_entries))
+                self.witness.budget_seconds = float(
+                    witness.get("budget_seconds", self.witness.budget_seconds))
+                self.witness.sync_interval = float(
+                    witness.get("sync_interval", self.witness.sync_interval))
+                self.witness.heartbeat_seconds = float(
+                    witness.get("heartbeat_seconds", self.witness.heartbeat_seconds))
+            except (TypeError, ValueError):
+                pass
+
+        desk = data.get("keydesk", {})
+        if isinstance(desk, dict):
+            try:
+                self.keydesk.port = int(desk.get("port", self.keydesk.port))
+                self.keydesk.max_body = int(desk.get("max_body", self.keydesk.max_body))
+                self.keydesk.timeout = float(desk.get("timeout", self.keydesk.timeout))
+            except (TypeError, ValueError):
+                pass
+            for name, route in (desk.get("routes") or {}).items():
+                if isinstance(route, dict) and route.get("upstream") and route.get("token_file"):
+                    self.keydesk.routes[str(name)] = KeyDeskRoute(
+                        upstream=str(route["upstream"]), token_file=str(route["token_file"]),
+                        header=str(route.get("header", "Authorization")),
+                        prefix=str(route.get("prefix", "Bearer ")))
 
         approval = data.get("approval", {})
         if isinstance(approval, dict):
@@ -220,6 +308,15 @@ class Config:
         self.cloud.url = env.get("TRUSTGATE_CLOUD_URL", self.cloud.url).rstrip("/")
         self.cloud.machine = env.get("TRUSTGATE_CLOUD_MACHINE", self.cloud.machine)
         self.cloud.api_key = env.get("TRUSTGATE_CLOUD_KEY", "")
+        key_file = env.get("TRUSTGATE_CLOUD_KEY_FILE", "")
+        if not self.cloud.api_key and key_file:
+            # For the guard room: the key sits in its private state folder,
+            # because a LaunchDaemon plist is readable by every user.
+            try:
+                self.cloud.api_key = Path(key_file).read_text(encoding="utf-8").strip()
+            except OSError:
+                pass
+        self.cloud.log_key = env.get("TRUSTGATE_CLOUD_LOG_KEY", self.cloud.log_key)
 
         self.approval.mode = env.get("TRUSTGATE_APPROVAL_MODE", self.approval.mode)
         self.approval.on_timeout = env.get(

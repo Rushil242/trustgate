@@ -289,6 +289,12 @@ class AuditEntry(BaseModel):
     protection_level: int | None = None
     """0: the gate ran as the same OS user as the caller. 1: a separate user."""
 
+    request_digest: str = ""
+    """Hash of the full request kept for replay (guard room). See core/replay.py."""
+    card: dict[str, Any] | None = None
+    """Signed yes: the effect card a person signs to approve this escalation."""
+    card_digest: str = ""
+
 
 class Outcome(StrEnum):
     """How an escalation ended.
@@ -304,6 +310,11 @@ class Outcome(StrEnum):
     denied = "denied"
     expired = "expired"
     unknown = "unknown"
+    ran = "ran"
+    """The tool ran after an escalation, and nobody is named as having said yes.
+
+    What a host's "the tool ran" event proves. In an unattended run with a
+    permissive mode no person saw anything, so this is never an approval."""
 
 
 class Approver(BaseModel):
@@ -370,6 +381,9 @@ class ResolutionEntry(BaseModel):
     Defaults to `false` because that is the weaker claim.
     """
 
+    approval: dict[str, Any] | None = None
+    """Signed yes: the card hash and the signatures that approved it."""
+
     prev_hash: str
     entry_hash: str = ""
 
@@ -391,6 +405,76 @@ class PolicyChangeEntry(BaseModel):
     by: str = ""
     os_uid: int | None = None
     note: str = ""
+    engine_version: str = ""
+    ts: float = 0.0
+    ts_ms: int | None = None
+    v: int = 1
+    key_id: str = ""
+    sig: str = ""
+    prev_hash: str
+    entry_hash: str = ""
+
+    @model_validator(mode="before")
+    @classmethod
+    def _time_from_ms(cls, data):
+        if isinstance(data, dict) and data.get("ts") is None and data.get("ts_ms") is not None:
+            data = {**data, "ts": int(data["ts_ms"]) / 1000}
+        return data
+
+
+class EffectEntry(BaseModel):
+    """What happened when the key desk forwarded an allowed request.
+
+    Written after the forward, so it is the effect, not the intent. `status` is
+    the upstream's HTTP status, or 0 when the forward failed (`error` says why).
+    `response_sha256` lets an auditor match a response someone kept. `witnessed`
+    is the decision line's receipt the desk held before it forwarded: the leaf
+    index and the checkpoint size. The token the desk added is never recorded.
+    """
+
+    seq: int
+    kind: str = "effect"
+    request_id: str
+    desk: str
+    method: str
+    url: str
+    status: int = 0
+    response_sha256: str = ""
+    response_bytes: int = 0
+    error: str = ""
+    witnessed: dict[str, int] = Field(default_factory=dict)
+    engine_version: str = ""
+    ts: float = 0.0
+    ts_ms: int | None = None
+    v: int = 1
+    key_id: str = ""
+    sig: str = ""
+    prev_hash: str
+    entry_hash: str = ""
+
+    @model_validator(mode="before")
+    @classmethod
+    def _time_from_ms(cls, data):
+        if isinstance(data, dict) and data.get("ts") is None and data.get("ts_ms") is not None:
+            data = {**data, "ts": int(data["ts_ms"]) / 1000}
+        return data
+
+
+class AliveEntry(BaseModel):
+    """A heartbeat: "the gate was running at this time, under this policy".
+
+    The guard room writes one every `every_s` seconds. A reader that sees the
+    gaps between entries grow past that knows the gate was stopped, frozen or
+    cut off, even if nobody wrote anything to say so. `note` is "start" on the
+    first heartbeat after the daemon starts, so restarts are visible too.
+    """
+
+    seq: int
+    kind: str = "alive"
+    request_id: str = ""
+    every_s: int
+    note: str = ""
+    policy_digest: str = ""
     engine_version: str = ""
     ts: float = 0.0
     ts_ms: int | None = None

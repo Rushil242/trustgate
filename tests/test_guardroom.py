@@ -198,7 +198,7 @@ def test_parallel_hook_processes_keep_one_chain(room, tmp_path):
         p.stdin.close()
     assert all(p.wait(timeout=60) == 0 for p in procs)
     result = AuditLedger(state / "audit.jsonl").verify()
-    assert result.ok and result.entries_checked == 25  # 24 decisions + start-up policy line
+    assert result.ok and result.entries_checked == 26  # 24 decisions + policy line + start beat
 
 
 def test_decision_through_the_socket_is_fast(room):
@@ -290,11 +290,29 @@ def test_guardroom_cli_accepts_the_printed_orders(argv):
     assert args.prod and args.func is cli.cmd_guardroom
 
 
-def test_resolve_needs_an_approver_name():
-    from trustgate.api import cli
+def test_resolve_needs_an_approver_name(tmp_path):
+    # --approver is optional on the command line (a signed yes needs no typed
+    # name), so the guard room itself refuses an approval that names nobody.
+    from trustgate.core.config import Config
+    from trustgate.guardroom.daemon import GuardRoom
 
-    with pytest.raises(SystemExit):
-        cli.build_parser().parse_args(["guardroom", "resolve", "r1", "approved"])
+    cfg = Config()
+    cfg.witness.heartbeat_seconds = 0
+    gr = GuardRoom(tmp_path / "state", cfg)
+    policy = ("version: 1\nmetadata:\n  name: t\nprinciples:\n  - id: prod\n"
+              "    statement: Production changes need a person.\n"
+              "    enforcement: deterministic\n    effect: escalate\n    match:\n"
+              "      action_type: [shell]\n      any_pattern: [\"terraform\\\\s+destroy\"]\n")
+    assert gr.handle({"op": "policy-install", "policy_text": policy, "by": "t"},
+                     caller_uid=0, admin=True)["ok"]
+    gr.handle({"op": "decide", "payload": {"tool_name": "Bash",
+                                           "tool_input": {"command": "terraform destroy"}}},
+              caller_uid=501, admin=False)
+    rid = next(iter(gr.ledger.escalations))
+    reply = gr.handle({"op": "resolve", "request_id": rid, "outcome": "approved"},
+                      caller_uid=0, admin=True)
+    assert not reply["ok"] and "name" in reply["error"]
+    assert gr.ledger.find_resolution(rid) is None
 
 
 def test_pending_lists_held_actions_and_the_hook_names_the_id(room, tmp_path, capsys):
@@ -358,3 +376,24 @@ def test_pending_on_the_agent_socket_shows_only_your_own_actions(room):
     assert any(i["caller"] == "unix:99999" for i in everyone)
     forged = daemon.request(run / "agent.sock", {"op": "pending", "all": True, "_admin": True})
     assert all(i["caller"] != "unix:99999" for i in forged["pending"])
+
+
+def test_a_huge_command_is_not_parsed_but_sent_to_a_person(tmp_path):
+    """Study E9: shell parsing is quadratic, so a 5 MB command stalled the gate for
+    minutes, long enough for the host to skip the hook. Now it is not parsed."""
+    import time
+
+    from trustgate.core.config import Config
+    from trustgate.guardroom.daemon import GuardRoom
+
+    cfg = Config()
+    cfg.witness.heartbeat_seconds = 0
+    cfg.approval.mode = "local"
+    gr = GuardRoom(tmp_path / "state", cfg)
+    t0 = time.perf_counter()
+    reply = gr.handle({"op": "decide", "payload": {"tool_name": "Bash", "tool_input": {
+        "command": "echo " + "a" * 5_000_000 + "; rm -rf /"}}}, caller_uid=501, admin=False)
+    assert time.perf_counter() - t0 < 10
+    out = reply["response"]["hookSpecificOutput"]
+    assert out["permissionDecision"] == "ask" and "too-large-to-check" in out[
+        "permissionDecisionReason"]

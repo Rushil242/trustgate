@@ -104,6 +104,11 @@ class Principle(BaseModel):
     severity: Severity = Severity.high
     match: Match | None = None
     effect: Effect = Effect.block
+    approvers: list[str] | None = None
+    """Signed yes: only these approvers (names from the policy's `approvers`)
+    may approve this rule's escalations. None means any listed approver."""
+    need: int = Field(default=1, ge=1, le=10)
+    """Signed yes: how many different approvers must sign."""
 
     @model_validator(mode="before")
     @classmethod
@@ -241,6 +246,39 @@ class Metadata(BaseModel):
     """Informational. A constitution may deliberately be surface-agnostic."""
 
 
+class ApproverKey(BaseModel):
+    """One person who may give a signed yes, and the key they sign with.
+
+    `webauthn`: `public_key` is the passkey's public key (SubjectPublicKeyInfo,
+    base64, as the enrol page prints it), `rp_id` the site name the passkey
+    belongs to, and `origins` the pages allowed to ask for it.
+    `ed25519`: `public_key` is the raw 32-byte key, base64.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    type: Literal["webauthn", "ed25519"]
+    public_key: str
+    rp_id: str = ""
+    origins: list[str] = Field(default_factory=list)
+    credential_id: str = ""
+
+    @model_validator(mode="after")
+    def _check(self) -> ApproverKey:
+        import base64
+        import binascii
+
+        try:
+            raw = base64.b64decode(self.public_key, validate=True)
+        except (binascii.Error, ValueError) as exc:
+            raise ValueError("public_key must be base64") from exc
+        if self.type == "ed25519" and len(raw) != 32:
+            raise ValueError("an ed25519 public_key is 32 bytes")
+        if self.type == "webauthn" and not self.rp_id:
+            raise ValueError("a webauthn approver needs rp_id")
+        return self
+
+
 class Constitution(BaseModel):
     """A parsed, validated policy file."""
 
@@ -259,6 +297,12 @@ class Constitution(BaseModel):
     known_tools: list[str] = Field(default_factory=list)
     """Tools that are fine to call with no rule about them (status lookups)."""
 
+    approvers: dict[str, ApproverKey] = Field(default_factory=dict)
+    """Signed yes: who may approve escalations, with their public keys. With
+    any listed, every escalation needs a signature over its effect card, and a
+    typed name is no longer enough. The list sits in the policy, so who may
+    approve is pinned by the policy hash like everything else."""
+
     _digest: str = PrivateAttr(default="")
     _source: str = PrivateAttr(default="")
 
@@ -276,6 +320,18 @@ class Constitution(BaseModel):
         Empty for a constitution built in code rather than loaded from text.
         """
         return self._digest
+
+    @model_validator(mode="after")
+    def _check_approvers(self) -> Constitution:
+        for p in self.principles:
+            unknown = set(p.approvers or []) - set(self.approvers)
+            if unknown:
+                raise ValueError(f"rule {p.id} names approvers not listed: "
+                                 f"{', '.join(sorted(unknown))}")
+            pool = len(p.approvers) if p.approvers else len(self.approvers)
+            if self.approvers and p.need > pool:
+                raise ValueError(f"rule {p.id} needs {p.need} approvers but only {pool} may sign")
+        return self
 
     @model_validator(mode="after")
     def _check_unique_ids(self) -> Constitution:

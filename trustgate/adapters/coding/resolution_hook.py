@@ -10,9 +10,15 @@ from the events that follow, keyed on `tool_use_id`:
 
 | Event                  | What it proves                    | Outcome    |
 |------------------------|-----------------------------------|------------|
-| `PostToolUse`          | the tool ran, so it was permitted | `approved` |
+| `PostToolUse`          | the tool ran, and nothing more    | `ran`      |
 | `PermissionDenied`     | Claude Code refused it            | `denied`   |
 | `PostToolUseFailure`   | it did not run, reason is text    | see below  |
+
+`PostToolUse` used to be recorded as `approved`, by the OS user. It proves
+less than that: in an unattended run with a permissive mode the tool runs and
+no person saw anything. So it is recorded as `ran`, with no person named and
+`gated: false`. A named approval comes only from someone who answered the gate
+itself (the admin socket, the Cloud), and a signed yes where the policy asks.
 
 `PostToolUseFailure` is the awkward one: it fires both when a user declines and
 when a permitted command simply errored, and the payload does not distinguish
@@ -59,16 +65,20 @@ DENIAL_PHRASES: tuple[str, ...] = (
 # How each outcome was established, recorded alongside it. An auditor reading
 # the ledger can tell direct evidence from inference without leaving the line.
 METHODS: dict[str, str] = {
-    "PostToolUse": "inferred: claude-code executed the tool, so permission was granted",
+    "PostToolUse": "observed: claude-code ran the tool; no person is named as approving it",
     "PermissionDenied": "observed: claude-code reported the permission was denied",
     "PostToolUseFailure": "inferred: claude-code reported the tool did not succeed",
 }
 
 
+NOBODY = "nobody named"
+"""The approver id of a `ran` record: the event names no person."""
+
+
 def classify(event: str, payload: dict[str, Any]) -> tuple[Outcome, str]:
     """Map a post-action event onto an outcome and the text that justifies it."""
     if event == "PostToolUse":
-        return Outcome.approved, ""
+        return Outcome.ran, ""
 
     if event == "PermissionDenied":
         return Outcome.denied, str(payload.get("denial_reason") or "")
@@ -127,18 +137,23 @@ def record(payload: dict[str, Any], ledger=None) -> dict[str, Any]:
         return {"recorded": False, "why": "no open escalation for this action"}
 
     outcome, detail = classify(event, payload)
+    ran = outcome is Outcome.ran
 
     try:
         entry = ledger.write_resolution(
             request_id=escalation.get("request_id", ""),
             outcome=outcome,
-            approver=Approver(id=principal_id(payload), method=METHODS.get(event, event)),
+            approver=Approver(
+                id=NOBODY if ran else principal_id(payload),
+                method=METHODS.get(event, event) + (f" (OS user {principal_id(payload)})"
+                                                    if ran else ""),
+            ),
             correlation_id=correlation_id,
             detail=detail,
-            # Claude Code held the tool call at its own prompt until someone
-            # answered, so this answer did gate the action even though we only
-            # observed the result rather than serving the prompt ourselves.
-            gated=True,
+            # A refusal at Claude Code's own prompt did hold the action. That the
+            # tool ran says nothing about whether anyone was asked, so it is the
+            # weaker claim: recorded afterwards.
+            gated=not ran,
         )
     except Exception as exc:  # noqa: BLE001
         return {"recorded": False, "why": f"could not append the resolution: {exc}"}

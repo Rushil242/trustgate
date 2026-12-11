@@ -231,6 +231,7 @@ class AuditLedger:
         correlation_id: str = "",
         detail: str = "",
         gated: bool = False,
+        approval: dict | None = None,
     ) -> ResolutionEntry:
         """Append the answer to an earlier escalation.
 
@@ -241,7 +242,7 @@ class AuditLedger:
         """
 
         def build(seq: int, prev_hash: str) -> dict:
-            return {
+            body = {
                 "seq": seq,
                 "kind": "resolution",
                 "request_id": request_id,
@@ -255,6 +256,9 @@ class AuditLedger:
                 "engine_version": ENGINE_VERSION,
                 "prev_hash": prev_hash,
             }
+            if approval is not None:
+                body["approval"] = approval
+            return body
 
         return ResolutionEntry.model_validate(self._append(build))
 
@@ -279,6 +283,50 @@ class AuditLedger:
             }
 
         return PolicyChangeEntry.model_validate(self._append(build))
+
+    def write_alive(self, every_s: int, policy_digest: str = "", note: str = ""):
+        """Record a heartbeat. See `AliveEntry`."""
+        from trustgate.core.models import AliveEntry
+
+        def build(seq: int, prev_hash: str) -> dict:
+            return {
+                "seq": seq,
+                "kind": "alive",
+                "ts": time.time(),
+                "every_s": int(every_s),
+                "note": note,
+                "policy_digest": policy_digest,
+                "engine_version": ENGINE_VERSION,
+                "prev_hash": prev_hash,
+            }
+
+        return AliveEntry.model_validate(self._append(build))
+
+    def write_effect(self, request_id: str, desk: str, method: str, url: str, status: int,
+                     response_sha256: str = "", response_bytes: int = 0, error: str = "",
+                     witnessed: dict | None = None):
+        """Record what a forwarded key desk request did. See `EffectEntry`."""
+        from trustgate.core.models import EffectEntry
+
+        def build(seq: int, prev_hash: str) -> dict:
+            return {
+                "seq": seq,
+                "kind": "effect",
+                "ts": time.time(),
+                "request_id": request_id,
+                "desk": desk,
+                "method": method,
+                "url": redact(url),
+                "status": int(status),
+                "response_sha256": response_sha256,
+                "response_bytes": int(response_bytes),
+                "error": redact(error),
+                "witnessed": {k: int(v) for k, v in (witnessed or {}).items()},
+                "engine_version": ENGINE_VERSION,
+                "prev_hash": prev_hash,
+            }
+
+        return EffectEntry.model_validate(self._append(build))
 
     def last_policy_digest(self) -> str:
         """The new_digest of the most recent policy_change entry, or ""."""

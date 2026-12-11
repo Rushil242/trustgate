@@ -126,6 +126,7 @@ def _record_cloud_answer(ledger, request_id: str, entry: dict) -> None:
             ),
             detail=str(entry.get("detail", "")),
             gated=True,
+            approval=entry.get("approval"),
         )
     except OSError:
         pass

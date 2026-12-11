@@ -7,6 +7,90 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ## [Unreleased]
 
+### Added (witness, bundle, signed yes)
+
+- **Witness receipts.** The guard room ships its log to the Cloud's Merkle log
+  and checks a signed receipt for each entry. `[witness] mode = "required"`
+  makes every allowed action wait for its receipt: no receipt, no action.
+- **Heartbeats.** A signed `alive` line every minute. The pack, the verifier
+  and the Cloud list silent periods, when the gate may have been off.
+- **Second witness** (`trustgate cosign`): co-signs a checkpoint only if it
+  extends the last one it signed, and refuses a fork.
+- **Evidence bundle and offline verifier** (`trustgate bundle`,
+  `trustgate verify-bundle`): seven checks, each PASS, FAIL or NOT PROVEN,
+  including replaying every decision with the policy it was made under.
+- **Signed yes.** Policies can list approvers with passkey or ed25519 keys,
+  per rule, with a two-person rule (`need: 2`). The gate holds the action
+  until signatures over its effect card arrive and check out. New commands:
+  `guardroom card`, `sign-card`, `approver-key`, `guardroom resolve --signed-yes`.
+- **The fence** (`trustgate sandbox-config`): Claude Code sandbox settings
+  made from the policy. Secret paths and the guard room's state cannot be
+  read, settings and hooks cannot be written, and the network reaches only
+  listed hosts; WebFetch and MCP config are closed. In a test with our own
+  macOS sandbox profile built from these paths, every file-reading spelling
+  from our bypass study failed to get the secret (self-measured). A secret in
+  an environment variable is not a file and is not covered.
+- **Key desk**: a local proxy in the guard room that holds API tokens. Each
+  request is decided, waits for its witness receipt, is forwarded with the
+  real token and leaves an `effect` line. Verifier check 6 ties every effect
+  to a witnessed allow.
+  It also withholds an answer that sends the token back encoded (base64 at
+  any offset or across lines, hex, URL, JSON or HTML escaping), withholds
+  compressed answers it cannot check, and refuses tokens under 16 characters.
+- Starter policy: four risky calls the friction study missed are now stopped.
+  Cloud storage deletes (aws s3 rm/rb/mv, s3api delete-, gsutil, gcloud storage,
+  az storage, s5cmd, rclone) need approval. Changing permissions or owner of
+  system folders (/etc, /usr but not /usr/local, /bin, /System, /Library) is
+  blocked; making a file writable by everyone (chmod 777, o+w, install -m 777,
+  umask 000) needs approval. Publishing a package, image or release (npm, pnpm,
+  yarn, bun, twine, poetry, uv, cargo, gem, docker push or --push, gh release,
+  lerna, changeset, mvn deploy, gradle publish, nuget) needs approval. These
+  patterns only match where a program starts, so the same words in a commit
+  message or an echo are not stopped. CI files and git hooks (.github/workflows,
+  .github/actions, .gitlab-ci, .circleci, .husky, .pre-commit-config.yaml,
+  Jenkinsfile and others) join the files whose edits need approval. The previous
+  starter's digest stays trusted.
+- `npm publish --dry-run` (and `--help`) pass the publishing rule; `git add`,
+  `actionlint` and `yamllint` count as read-only, so staging or linting a CI file
+  no longer asks for approval.
+- Path rules now also match the cleaned form of a path, so `.claude//settings.json`
+  or `a/./b` no longer slips past a protected-file glob.
+- `ssh -i KEY`, `scp -i KEY` and `sftp -i KEY` no longer count as reading a
+  secret when the key is used only as the login key. Any other mention of the
+  key in the same command (cat, a copy, an upload, a redirect, a glob, a sweep by
+  tar or cp, a shell function named ssh, an exported variable) still blocks, as
+  do ssh options that run or load a local program (-F, -I, scp/sftp -S, -D,
+  sftp -b, and every -o setting outside a short safe list). rsync is not covered:
+  its -i is not a key.
+- Card-number redaction no longer fires on a run of digits inside a UUID or hex
+  id. About 1 random UUID in 300 was being redacted as a card, which left an
+  honest request out of the evidence bundle.
+- **Starter policy**: `no-remote-pipe-to-shell` now looks at every stage of a
+  pipeline and through wrappers (`| cat | python3`, `| env bash`, `| xargs`),
+  which it used to miss. It still blocks every shell and interpreter fed a
+  download, with two narrow exceptions that only read it as data:
+  `python -m json.tool`, and `python -c` with one quoted program that names
+  nothing able to run code. Downloading to a file and then running that file
+  is a different shape that no text rule covers well; the fence is the answer.
+  The previous starter's digest stays trusted.
+- **Heads** (`trustgate fetch-head`, `verify-bundle --head`): the Cloud's
+  signed word on a machine's last line. A bundle with lines cut from its end,
+  or a rewritten tail, now fails check 3 instead of passing.
+
+### Changed
+
+- **A tool that ran is no longer an approval.** Claude Code's PostToolUse
+  event after an escalation is recorded as outcome `ran`, with no person
+  named and `gated: false`. Before, it was recorded as `approved` by the OS
+  user, even in unattended runs where nobody saw anything.
+- **Very large inputs go to a person.** Text over 64,000 characters is not
+  parsed (rule `too-large-to-check`). A 5 MB command used to stall the gate.
+- **One round trip per witnessed action.** The Cloud sends the consistency
+  proof with the receipts. At 100 ms of network delay a decision takes about
+  210 ms, down from about 420 ms (self-measured).
+- **Faster offline check.** Replay parses each kept policy once: about 28 s
+  per 100,000 lines, down from about 6 minutes (self-measured).
+
 ### Added (guard room)
 
 - **`trustgated`, the guard room** (`trustgate guardroom serve`): the gate as its
